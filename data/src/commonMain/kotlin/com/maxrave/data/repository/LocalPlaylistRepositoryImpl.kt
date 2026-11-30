@@ -63,6 +63,9 @@ internal class LocalPlaylistRepositoryImpl(
             localDataSource.getLocalPlaylist(id)
         }
 
+    override fun observeAllLocalPlaylists(): Flow<List<LocalPlaylistEntity>> =
+        localDataSource.observeAllLocalPlaylists().flowOn(Dispatchers.IO)
+
     override fun getAllLocalPlaylists(): Flow<List<LocalPlaylistEntity>> =
         flow {
             val list =

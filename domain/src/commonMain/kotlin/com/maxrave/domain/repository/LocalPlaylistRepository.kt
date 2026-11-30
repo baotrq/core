@@ -17,6 +17,12 @@ interface LocalPlaylistRepository {
 
     fun getAllLocalPlaylists(): Flow<List<LocalPlaylistEntity>>
 
+    /**
+     * Every local playlist, newest first, kept current: emits again on every create, delete, rename
+     * or cover change. [getAllLocalPlaylists] reads once; use this for anything left on screen.
+     */
+    fun observeAllLocalPlaylists(): Flow<List<LocalPlaylistEntity>>
+
     suspend fun updateLocalPlaylistTracks(
         tracks: List<String>,
         id: Long,

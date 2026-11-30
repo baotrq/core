@@ -34,4 +34,19 @@ interface PlaylistImportRepository {
      * playlist. Songs removed or reordered in SimpMusic stay that way.
      */
     fun resync(localPlaylistId: Long): Flow<PlaylistImportProgress>
+
+    /**
+     * Brings songs liked on the signed-in YouTube account into Favorites. One way: nothing here
+     * changes the account. Only songs newly liked on YouTube since the last sync are added, so a
+     * song unliked in the app is not liked again. Runs at most every 15 minutes unless [force];
+     * returns how many songs it added (0 when skipped or signed out).
+     */
+    suspend fun syncYouTubeLiked(force: Boolean = false): Result<Int>
+
+    /**
+     * Keeps an imported Spotify Liked Songs list current: once the user has imported Liked Songs,
+     * newly liked Spotify songs are matched, added to that list and liked into Favorites. Does
+     * nothing until that first import. Returns how many songs it added.
+     */
+    suspend fun syncSpotifyLiked(force: Boolean = false): Result<Int>
 }

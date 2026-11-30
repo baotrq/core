@@ -45,6 +45,8 @@ sealed interface PlaylistImportProgress {
          * how many tracks Spotify says it has.
          */
         val partialOf: Int? = null,
+        /** Spotify Liked Songs: the songs were also liked into Favorites. */
+        val toFavorites: Boolean = false,
     ) : PlaylistImportProgress
 
     data class Error(

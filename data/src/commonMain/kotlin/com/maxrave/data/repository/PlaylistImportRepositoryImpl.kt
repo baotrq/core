@@ -41,6 +41,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlin.time.Clock
 
@@ -52,6 +54,11 @@ private const val SPOTIFY_PAGE = 100
 
 // Liked Songs can run to thousands; a cap keeps one import from running for half an hour.
 private const val MAX_SPOTIFY_TRACKS = 5000
+
+/** YouTube Music's Liked Music playlist, which goes to Favorites rather than becoming a playlist. */
+const val YOUTUBE_LIKED_MUSIC = "LM"
+private const val LIKED_SYNC_INTERVAL_MS = 15 * 60 * 1000L
+private const val SPOTIFY_LIKED_PLAYLIST_KEY = "spotify_liked_playlist_id"
 
 /** DataStore key holding what a Spotify import needs to be re-synced: [SpotifyImportRecord]. */
 private fun recordKey(localPlaylistId: Long) = "spotify_import_$localPlaylistId"
@@ -175,7 +182,75 @@ internal class PlaylistImportRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 
+    private val spotifyLikedLock = Mutex()
+    private var spotifyLikedSyncedAt = 0L
+
+    override suspend fun syncSpotifyLiked(force: Boolean): Result<Int> =
+        runCatching {
+            spotifyLikedLock.withLock {
+                val nowMs = Clock.System.now().toEpochMilliseconds()
+                if (dataStoreManager.spdc.first().isEmpty()) return@runCatching 0
+                if (!force && nowMs - spotifyLikedSyncedAt < LIKED_SYNC_INTERVAL_MS) return@runCatching 0
+                // Automatic only after the user imported Liked Songs once.
+                val playlistId = spotifyLikedPlaylistId() ?: return@runCatching 0
+                spotifyLikedSyncedAt = nowMs
+                var added = 0
+                importSpotify(ImportSource(ImportService.SPOTIFY, ImportSource.LIKED_SONGS), existingPlaylistId = playlistId) { progress ->
+                    if (progress is PlaylistImportProgress.Done) added = progress.added
+                }
+                added
+            }
+        }.onFailure { Logger.w(TAG, "Spotify liked sync failed: ${it.message}") }
+
+    /** The local playlist Liked Songs was imported into, if it still exists. */
+    private suspend fun spotifyLikedPlaylistId(): Long? {
+        val remembered = dataStoreManager.getString(SPOTIFY_LIKED_PLAYLIST_KEY).first()?.toLongOrNull()
+        if (remembered != null && localDataSource.getLocalPlaylist(remembered) != null && readRecord(remembered)?.source == ImportSource.LIKED_SONGS) {
+            return remembered
+        }
+        // Imported by a build that did not remember it, or the remembered one was deleted.
+        val found =
+            localDataSource.getAllLocalPlaylists(1000, 0).firstOrNull { readRecord(it.id)?.source == ImportSource.LIKED_SONGS }?.id
+        found?.let { dataStoreManager.putString(SPOTIFY_LIKED_PLAYLIST_KEY, it.toString()) }
+        return found
+    }
+
     // ── YouTube ─────────────────────────────────────────────────────────
+
+    private val likedSyncLock = Mutex()
+    private var likedSyncedAt = 0L
+
+    override suspend fun syncYouTubeLiked(force: Boolean): Result<Int> =
+        runCatching {
+            likedSyncLock.withLock {
+                val nowMs = Clock.System.now().toEpochMilliseconds()
+                if (dataStoreManager.loggedIn.first() != DataStoreManager.TRUE) return@runCatching 0
+                if (!force && nowMs - likedSyncedAt < LIKED_SYNC_INTERVAL_MS) return@runCatching 0
+                // At launch this runs before the session cookie reaches the YouTube client; asking
+                // then answers with a bare "Error".
+                YouTubeSession.awaitApplied()
+                val result = playlistRepository.getFullPlaylistData(YOUTUBE_LIKED_MUSIC, "").first()
+                val tracks = (result as? Resource.Success)?.data?.tracks ?: throw Exception(result.message ?: "Liked Music not found")
+                likedSyncedAt = nowMs
+                // Not per account: the session cookie rotates, and a record that reset with it would
+                // like again every song the user had unliked here.
+                val key = "youtube_liked_seen"
+                val seen =
+                    dataStoreManager.getString(key).first()?.let {
+                        runCatching { json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull()
+                    }.orEmpty().toSet()
+                val fresh = tracks.distinctBy { it.videoId }.filter { it.videoId !in seen }
+                // Liked Music lists the newest like first; marking oldest first leaves the newest
+                // with the latest favoriteAt, so Favorites keeps YouTube's order.
+                fresh.reversed().forEach { track ->
+                    localDataSource.insertSong(track.toSongEntity())
+                    localDataSource.updateLiked(1, track.videoId)
+                }
+                dataStoreManager.putString(key, json.encodeToString(ListSerializer(String.serializer()), (seen + tracks.map { it.videoId }).toList()))
+                Logger.i(TAG, "YouTube liked: ${fresh.size} new of ${tracks.size}")
+                fresh.size
+            }
+        }.onFailure { Logger.w(TAG, "YouTube liked sync failed: ${it.message}") }
 
     private suspend fun importYouTube(
         source: ImportSource,
@@ -233,6 +308,10 @@ internal class PlaylistImportRepositoryImpl(
                 listOf(track.name, track.artists.joinToString(", ")).filter { it.isNotBlank() }.joinToString(" – ")
             }
         localDataSource.insertSongs(found.map { it.toSongEntity() })
+        if (source.isLikedSongs) {
+            // Spotify lists the newest like first; oldest first keeps that order in Favorites.
+            found.reversed().forEach { localDataSource.updateLiked(1, it.videoId) }
+        }
 
         val playlistId =
             if (existingPlaylistId == null) {
@@ -248,6 +327,7 @@ internal class PlaylistImportRepositoryImpl(
                 existingPlaylistId
             }
 
+        if (source.isLikedSongs) dataStoreManager.putString(SPOTIFY_LIKED_PLAYLIST_KEY, playlistId.toString())
         val newSeen = (record?.seen.orEmpty() + todo.map { it.id }).distinct()
         dataStoreManager.putString(
             recordKey(playlistId),
@@ -261,6 +341,7 @@ internal class PlaylistImportRepositoryImpl(
                 added = found.size,
                 unmatched = unmatched,
                 partialOf = read.total?.takeIf { read.partial && it > read.tracks.size },
+                toFavorites = source.isLikedSongs,
             ),
         )
     }
