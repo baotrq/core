@@ -30,6 +30,13 @@ interface PlaylistImportRepository {
     suspend fun spotifySourceOf(localPlaylistId: Long): String?
 
     /**
+     * Emits whenever an import records where a playlist came from. That record is written after
+     * the playlist row, so a list labelling playlists by origin must re-read on this as well as on
+     * the table, or a fresh Spotify import shows as made here until something else changes.
+     */
+    fun importChanges(): Flow<Long>
+
+    /**
      * Adds the Spotify tracks that are new since the last import or re-sync to the end of the
      * playlist. Songs removed or reordered in SimpMusic stay that way.
      */

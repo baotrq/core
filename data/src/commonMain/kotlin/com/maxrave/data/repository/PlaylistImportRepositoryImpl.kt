@@ -32,6 +32,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -83,6 +85,10 @@ internal class PlaylistImportRepositoryImpl(
     private val localPlaylistRepository: LocalPlaylistRepository,
 ) : PlaylistImportRepository {
     private val json = Json { ignoreUnknownKeys = true }
+
+    private val importChanges = MutableStateFlow(0L)
+
+    override fun importChanges(): Flow<Long> = importChanges
 
     private val anonymousLock = Mutex()
     private var anonymousToken: Pair<String, Long>? = null
@@ -333,6 +339,7 @@ internal class PlaylistImportRepositoryImpl(
             recordKey(playlistId),
             json.encodeToString(SpotifyImportRecord.serializer(), SpotifyImportRecord(source.id, newSeen)),
         )
+        importChanges.update { it + 1 }
         Logger.i(TAG, "spotify ${source.id}: ${found.size} added, ${unmatched.size} not found, read ${read.tracks.size}/${read.total}")
         emit(
             PlaylistImportProgress.Done(
