@@ -26,6 +26,7 @@ import io.ktor.client.statement.request
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
 import io.ktor.http.contentType
 import io.ktor.http.userAgent
 import io.ktor.serialization.kotlinx.KotlinxSerializationConverter
@@ -265,6 +266,44 @@ class SpotifyClient {
             )
         }
 
+    /**
+     * The public embed widget of a playlist. Its HTML carries the first 100 tracks in
+     * `__NEXT_DATA__` and needs no token at all, which is what lets a pasted link work signed out.
+     */
+    suspend fun getEmbedPlaylist(playlistId: String) =
+        jsonClient.get("https://open.spotify.com/embed/playlist/$playlistId") {
+            header(HttpHeaders.UserAgent, BROWSER_USER_AGENT)
+            header(HttpHeaders.Accept, "text/html")
+        }
+
+    /** The public playlist page, whose `music:song_count` meta tag states the full track count. */
+    suspend fun getPlaylistPage(playlistId: String) =
+        jsonClient.get("https://open.spotify.com/playlist/$playlistId") {
+            // A full browser user agent gets the client-rendered page, which has no meta tags;
+            // the bare one gets the server-rendered page that states the count.
+            header(HttpHeaders.UserAgent, "Mozilla/5.0")
+            header(HttpHeaders.Accept, "text/html")
+        }
+
+    /**
+     * One call to the web player's own GraphQL endpoint, the one open.spotify.com itself uses.
+     * [body] is the whole request (`operationName`, `variables`, `extensions.persistedQuery`).
+     */
+    suspend fun pathfinderQuery(
+        body: String,
+        token: String,
+        clientToken: String?,
+    ) = jsonClient.post("https://api-partner.spotify.com/pathfinder/v2/query") {
+        header(HttpHeaders.UserAgent, BROWSER_USER_AGENT)
+        header(HttpHeaders.Authorization, "Bearer $token")
+        if (!clientToken.isNullOrEmpty()) header("Client-Token", clientToken)
+        header("App-platform", "WebPlayer")
+        header(HttpHeaders.Accept, "application/json")
+        header(HttpHeaders.Origin, "https://open.spotify.com")
+        header(HttpHeaders.Referrer, "https://open.spotify.com/")
+        setBody(TextContent(body, ContentType.Application.Json))
+    }
+
     fun getRandomUserAgent(): String {
         val macOSVersion = "${Random.nextInt(11, 15)}_${Random.nextInt(4, 9)}"
         val webKitVersion = "${Random.nextInt(530, 537)}.${Random.nextInt(30, 37)}"
@@ -276,5 +315,10 @@ class SpotifyClient {
 
     companion object {
         const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/74.0.3729.157 Safari/537.36"
+
+        // A current browser: the embed page and the GraphQL endpoint both answered a 2019 Chrome
+        // with a bot check in other clients' reports.
+        const val BROWSER_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 }
