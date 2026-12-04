@@ -18,7 +18,9 @@ import com.maxrave.domain.data.model.taste.TasteReading
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -68,14 +70,26 @@ class AiService(
             ModelId(customModelId)
         } else {
             when (aiHost) {
-                // Fork: gemini-2.0-flash is retired (gone from the models list by 2026-10), and a request
-                // for it failed with nothing shown to the user. 2.5-flash is the stable one that is left.
-                AIHost.GEMINI -> ModelId("gemini-2.5-flash")
+                // Fork: gemini-2.0-flash is retired, and a request for it failed with nothing shown to
+                // the user. Gemini 3 Flash is listed on Google's models page only as a preview id.
+                AIHost.GEMINI -> ModelId("gemini-3-flash-preview")
                 AIHost.OPENAI -> ModelId("gpt-4o")
                 AIHost.CUSTOM_OPENAI -> ModelId("gpt-4o")
             }
         }
     }
+
+    /**
+     * The provider's model IDs, sorted, from its OpenAI-style `GET /models`. Throws when the provider
+     * has no such endpoint; Settings then asks for the ID by hand. Gemini names its models
+     * `models/gemini-...` while requests use the bare ID, so the prefix goes.
+     */
+    suspend fun listModels(): List<String> =
+        openAI
+            .models()
+            .map { if (aiHost == AIHost.GEMINI) it.id.id.removePrefix("models/") else it.id.id }
+            .distinct()
+            .sorted()
 
     /**
      * One reading of the listener's taste from [input].
@@ -156,7 +170,8 @@ class AiService(
                             "- Keep ALL keys exactly the same and output EXACTLY the same number of entries; never merge, split, add or remove entries.\n" +
                             "\n" +
                             "OUTPUT:\n" +
-                            "- A JSON object with the \"translations\" field mapping the same keys to translated lines (or an empty object when the input is already in the target language)."
+                            "- A JSON object with the \"translations\" field mapping the same keys to translated lines (or an empty object when the input is already in the target language).\n" +
+                            "- Example: {\"translations\": {\"0\": \"First line\", \"2\": \"Third line\"}}"
                     }
                     user {
                         content {
@@ -182,8 +197,7 @@ class AiService(
                 ?.firstOrNull()
                 ?.value ?: jsonContent
         val cleanedJson = jsonData.replace("```json", "").replace("```", "")
-        val translationResponse = json.decodeFromString<TranslationResponse>(cleanedJson)
-        val translatedMap = translationResponse.translations
+        val translatedMap = parseTranslations(cleanedJson)
         if (translatedMap.isEmpty()) {
             throw IllegalStateException(
                 "Input lyrics are already in the target language ($targetLanguage). Translation aborted.",
@@ -218,6 +232,31 @@ class AiService(
         )
     }
 
+    /**
+     * The `translations` of a reply as line index to text: an object of them (the open schema and
+     * `json_object`), or a list of key/value pairs (what a strict schema has to ask for).
+     */
+    private fun parseTranslations(raw: String): Map<String, String> =
+        when (val translations = (json.parseToJsonElement(raw) as? JsonObject)?.get("translations")) {
+            is JsonObject -> {
+                translations.mapNotNull { (key, value) -> (value as? JsonPrimitive)?.content?.let { key to it } }.toMap()
+            }
+
+            is JsonArray -> {
+                translations
+                    .mapNotNull { item ->
+                        val pair = item as? JsonObject ?: return@mapNotNull null
+                        val key = (pair["key"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+                        val value = (pair["value"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+                        key to value
+                    }.toMap()
+            }
+
+            else -> {
+                emptyMap()
+            }
+        }
+
     companion object {
         /**
          * How long a request may go without a byte coming back. The library's default is 30 s,
@@ -250,11 +289,6 @@ class AiService(
             )
     }
 }
-
-@kotlinx.serialization.Serializable
-data class TranslationResponse(
-    val translations: Map<String, String> = emptyMap(),
-)
 
 enum class AIHost {
     GEMINI,
