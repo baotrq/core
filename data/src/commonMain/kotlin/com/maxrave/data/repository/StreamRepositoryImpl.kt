@@ -268,7 +268,13 @@ internal class StreamRepositoryImpl(
                             keyScale = knownMetadata?.keyScale,
                         ),
                     )
-                    if (knownMetadata == null && !isVideo && durationSecond != null && data.third == MediaType.Song) {
+                    // Tidal is asked only while AutoMix (crossfade on Auto) is on, the one thing that reads the
+                    // result: every other lookup only spends Tidal's rate limit, and a 429 there is what left
+                    // AutoMix on the fixed fade (upstream #2965).
+                    val autoMixOn =
+                        dataStoreManager.crossfadeEnabled.first() == DataStoreManager.TRUE &&
+                            dataStoreManager.crossfadeDuration.first() == DataStoreManager.CROSSFADE_DURATION_AUTO
+                    if (knownMetadata == null && autoMixOn && !isVideo && durationSecond != null && data.third == MediaType.Song) {
                         searchAudioMetadataInBackground(
                             formatRowId = formatRowId,
                             title = response.videoDetails?.title ?: "",
