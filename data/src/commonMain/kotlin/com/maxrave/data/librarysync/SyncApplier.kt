@@ -2,17 +2,25 @@ package com.maxrave.data.librarysync
 
 import com.maxrave.data.db.SyncDao
 import com.maxrave.data.db.datasource.LocalDataSource
+import com.maxrave.data.repository.moveSpotifyImportRecord
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
 import com.maxrave.domain.data.entities.PairSongLocalPlaylist
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.extension.now
+import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 
 private const val TAG = "LibrarySync"
+
+/** A playlist to delete as a duplicate, and the copy of its group that stays. */
+internal data class DuplicateCopy(
+    val copy: LocalPlaylistEntity,
+    val kept: LocalPlaylistEntity,
+)
 
 /**
  * Writes the other device's changes into this database, one at a time; [SyncEngine] decides which
@@ -23,6 +31,7 @@ private const val TAG = "LibrarySync"
 internal class SyncApplier(
     private val dao: SyncDao,
     private val local: LocalDataSource,
+    private val dataStoreManager: DataStoreManager,
 ) {
     suspend fun applyRefs(refs: SyncRefs) {
         refs.songs.forEach { dao.insertSongIfMissing(it.toEntity()) }
@@ -155,18 +164,28 @@ internal class SyncApplier(
      * Copies of one playlist (same name, same songs) that pairings before [sameCopy] existed left on
      * this device: every one but the copy [keptCopyOrder] puts first. Empty playlists are never grouped.
      */
-    suspend fun duplicateCopies(): List<LocalPlaylistEntity> =
+    suspend fun duplicateCopies(): List<DuplicateCopy> =
         dao
             .localPlaylists()
             .groupBy { it.title to songSetKey(dao.playlistOrder(it.id)) }
             .filterKeys { it.second != null }
             .values
-            .flatMap { copies -> copies.sortedWith(keptCopyOrder).drop(1) }
+            .flatMap { copies ->
+                val sorted = copies.sortedWith(keptCopyOrder)
+                sorted.drop(1).map { DuplicateCopy(it, sorted.first()) }
+            }
 
-    /** Deleted the normal way, outside [SyncApplying], so each deletion is recorded for the other device. */
-    suspend fun deleteCopies(copies: List<LocalPlaylistEntity>) {
-        copies.forEach { local.deleteLocalPlaylist(it.id) }
-        Logger.i(TAG, "removed ${copies.size} duplicate playlists: ${copies.joinToString { "${it.id}" }}")
+    /**
+     * Deleted the normal way, outside [SyncApplying], so each deletion is recorded for the other device.
+     * A copy's Spotify import record moves to the copy that stays first, so Re-sync from Spotify and
+     * the origin tag survive the cleanup.
+     */
+    suspend fun deleteCopies(copies: List<DuplicateCopy>) {
+        copies.forEach {
+            dataStoreManager.moveSpotifyImportRecord(it.copy.id, it.kept.id)
+            local.deleteLocalPlaylist(it.copy.id)
+        }
+        Logger.i(TAG, "removed ${copies.size} duplicate playlists: ${copies.joinToString { "${it.copy.id}" }}")
     }
 
     private fun linkState(youtubePlaylistId: String?) =

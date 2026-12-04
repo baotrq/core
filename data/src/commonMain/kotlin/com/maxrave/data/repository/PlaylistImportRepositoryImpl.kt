@@ -66,6 +66,21 @@ private const val SPOTIFY_LIKED_PLAYLIST_KEY = "spotify_liked_playlist_id"
 private fun recordKey(localPlaylistId: Long) = "spotify_import_$localPlaylistId"
 
 /**
+ * Hands the import record of playlist [from] to [to], unless [to] already has one. Library sync's
+ * duplicate cleanup calls it before deleting [from], or Re-sync from Spotify and the origin tag
+ * would go with the copy that held the record. There is no remove API, so [from]'s key stays
+ * behind, the same as when a playlist is deleted.
+ */
+internal suspend fun DataStoreManager.moveSpotifyImportRecord(
+    from: Long,
+    to: Long,
+) {
+    if (from == to || getString(recordKey(to)).first() != null) return
+    val record = getString(recordKey(from)).first() ?: return
+    putString(recordKey(to), record)
+}
+
+/**
  * Where a local playlist came from on Spotify, and every Spotify track already handled for it
  * (added or not found). Re-sync adds only tracks missing from [seen], so a song the user deleted
  * here does not come back.

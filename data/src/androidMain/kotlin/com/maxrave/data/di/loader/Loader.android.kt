@@ -29,7 +29,7 @@ actual fun loadLoginSyncModule() {
             single<LoginSyncSenderRepository> { LoginSyncSenderRepositoryImpl(get(), LoginSyncClient()) }
             // Library sync (#2663): this phone drives every round with the computer it is paired with.
             single { SyncedSettings(get(), get()) }
-            single { SyncEngine(get(), get(), SyncApplier(get(), get()), get()) }
+            single { SyncEngine(get(), get(), SyncApplier(get(), get(), get()), get()) }
             single<LibrarySyncPhoneRepository> {
                 LibrarySyncPhoneRepositoryImpl(get(), get(), get(), get(), get(), get(), get(), PairedSyncClient())
             }
