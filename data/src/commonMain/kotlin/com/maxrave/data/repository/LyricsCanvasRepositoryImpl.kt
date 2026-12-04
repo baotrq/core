@@ -20,6 +20,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.LyricsCanvasRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.connectArtists
+import com.maxrave.domain.utils.isSameRecording
 import com.maxrave.domain.utils.toListName
 import com.maxrave.domain.utils.toPlainLrcString
 import com.maxrave.domain.utils.toRichSyncLrcString
@@ -203,23 +204,11 @@ internal class LyricsCanvasRepositoryImpl(
                             .searchSpotifyTrack(q, authToken, spotifyClientToken)
                             .onSuccess { searchResponse ->
                                 Logger.d("Canvas", "Spotify search: ${searchResponse.data?.searchV2?.tracksV2?.items?.size ?: 0} tracks")
+                                // Only a result that is this very recording (same title, version words, artist and
+                                // length); no match means no Spotify canvas, never the first hit.
                                 val track =
-                                    if (duration != 0) {
-                                        // totalMilliseconds is in ms and duration in seconds.
-                                        searchResponse.data?.searchV2?.tracksV2?.items?.find { item ->
-                                            item.item?.data?.duration?.totalMilliseconds?.let { abs(it / 1000 - duration) <= 5 } == true
-                                        }
-                                            ?: searchResponse.data
-                                                ?.searchV2
-                                                ?.tracksV2
-                                                ?.items
-                                                ?.firstOrNull()
-                                    } else {
-                                        searchResponse.data
-                                            ?.searchV2
-                                            ?.tracksV2
-                                            ?.items
-                                            ?.firstOrNull()
+                                    searchResponse.data?.searchV2?.tracksV2?.items?.firstOrNull { item ->
+                                        item.isSameRecordingAs(song?.title.orEmpty(), song?.artistName?.joinToString(", ").orEmpty(), duration)
                                     }
                                 if (track != null) {
                                     Logger.d("Canvas", "Spotify track: ${track.item?.data?.id}")
@@ -405,6 +394,8 @@ internal class LyricsCanvasRepositoryImpl(
         dataStoreManager: DataStoreManager,
         query: String,
         duration: Int?,
+        title: String,
+        artist: String,
     ): Flow<Resource<Lyrics>> =
         flow {
             runCatching {
@@ -471,26 +462,16 @@ internal class LyricsCanvasRepositoryImpl(
                         .searchSpotifyTrack(q, authToken, spotifyClientToken)
                         .onSuccess { searchResponse ->
                             val items = searchResponse.data?.searchV2?.tracksV2?.items
-                            // A hit whose length differs is usually another version of the song (a
-                            // remix, the original of a sped-up edit): its words are still likely
-                            // right, its timing is not. So it is kept, but as plain lyrics, which
-                            // the lookup only falls back to when no source has a timed match.
-                            val lengthMatch =
-                                if (duration != null && duration != 0) {
-                                    items?.find { item ->
-                                        item.item?.data?.duration?.totalMilliseconds?.let { abs(it / 1000 - duration) <= 5 } == true
-                                    }
-                                } else {
-                                    items?.firstOrNull()
-                                }
-                            val track = lengthMatch ?: items?.firstOrNull()
+                            // Only a result that is this very recording; no match means no Spotify lyrics, so the
+                            // next source answers instead of a remix's or original's words.
+                            val track = items?.firstOrNull { it.isSameRecordingAs(title, artist, duration) }
                             Logger.d("Lyrics", "track: $track")
                             if (track != null) {
                                 spotify
                                     .getSpotifyLyrics(track.item?.data?.id ?: "", spotifyPersonalToken, spotifyClientToken)
                                     .onSuccess {
                                         val lyrics = it.toLyrics()
-                                        emit(Resource.Success<Lyrics>(if (lengthMatch == null) lyrics.copy(syncType = "UNSYNCED") else lyrics))
+                                        emit(Resource.Success<Lyrics>(lyrics))
                                     }.onFailure {
                                         it.printStackTrace()
                                         emit(Resource.Error<Lyrics>("Not found"))
@@ -1101,3 +1082,22 @@ private fun AMAlbumResource.hasAnimatedArtwork(): Boolean =
 private fun AMEditorialVideo.preferredRendition(): AMMotionVideo? =
     listOfNotNull(motionDetailTall, motionTallVideo3x4, motionDetailSquare, motionSquareVideo1x1)
         .firstOrNull { it.video != null }
+
+/** Whether a Spotify search hit is the recording [title] by [artist] of [durationSeconds] (0 or null: unknown). */
+private fun com.maxrave.spotify.model.response.spotify.search.SpotifySearchResponse.Data.Search.TracksV2.Items
+    .isSameRecordingAs(
+        title: String,
+        artist: String,
+        durationSeconds: Int?,
+    ): Boolean {
+    val data = item?.data ?: return false
+    return isSameRecording(
+        data.name.orEmpty(),
+        data.artists?.items?.mapNotNull { it.profile?.name }?.joinToString(", ").orEmpty(),
+        data.duration?.totalMilliseconds?.let { it / 1000.0 },
+        title,
+        artist,
+        durationSeconds,
+        5.0,
+    )
+}

@@ -64,6 +64,8 @@ interface LyricsCanvasRepository {
         dataStoreManager: DataStoreManager,
         query: String,
         duration: Int?,
+        title: String,
+        artist: String,
     ): Flow<Resource<Lyrics>>
 
     fun getLrclibLyricsData(

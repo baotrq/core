@@ -1,5 +1,6 @@
 package org.simpmusic.lyrics.parser
 
+import com.maxrave.domain.utils.isSameRecording
 import org.simpmusic.lyrics.models.response.LrclibObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
