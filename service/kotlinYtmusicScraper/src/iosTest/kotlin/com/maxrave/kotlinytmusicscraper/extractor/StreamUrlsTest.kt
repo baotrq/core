@@ -4,8 +4,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class StreamUrlsTest {
     private fun array(text: String) = Json.parseToJsonElement(text) as JsonArray
@@ -74,5 +76,63 @@ class StreamUrlsTest {
         assertEquals(url, rebuildUrl(url))
         assertEquals(24_140_597L, contentLengthOfUrl("https://h/v?clen=24140597&x=1"))
         assertNull(contentLengthOfUrl("https://h/v?x=1"))
+    }
+
+    @Test
+    fun resolvedClientGoesFirstAndCutOffGoesLast() {
+        val order = listOf("VISIONOS", "WEB_REMIX", "ANDROID", "VR")
+        assertEquals(listOf("ANDROID", "VISIONOS", "WEB_REMIX", "VR"), reorderClients(order, "ANDROID", ClientEvent.RESOLVED))
+        assertEquals(listOf("WEB_REMIX", "ANDROID", "VR", "VISIONOS"), reorderClients(order, "VISIONOS", ClientEvent.CUT_OFF))
+        // Already in place: nothing moves.
+        assertEquals(order, reorderClients(order, "VISIONOS", ClientEvent.RESOLVED))
+        assertEquals(order, reorderClients(order, "VR", ClientEvent.CUT_OFF))
+        // Unknown client leaves the order alone.
+        assertEquals(order, reorderClients(order, "TV", ClientEvent.RESOLVED))
+    }
+
+    @Test
+    fun eventsAccumulateAcrossTheSession() {
+        var order = listOf("A", "B", "C")
+        order = reorderClients(order, "A", ClientEvent.CUT_OFF) // B C A
+        order = reorderClients(order, "C", ClientEvent.RESOLVED) // C B A
+        order = reorderClients(order, "B", ClientEvent.CUT_OFF) // C A B
+        assertEquals(listOf("C", "A", "B"), order)
+    }
+
+    @Test
+    fun sameFileNeedsItagClenAndLmtEqual() {
+        val a = "https://rr1---sn-aaa.googlevideo.com/videoplayback?itag=140&clen=100&lmt=55&expire=1&sig=x"
+        val b = "https://rr2---sn-bbb.googlevideo.com/videoplayback?sig=y&lmt=55&clen=100&itag=140"
+        assertTrue(sameFile(a, b))
+        assertFalse(sameFile(a, b.replace("clen=100", "clen=101")))
+        assertFalse(sameFile(a, b.replace("lmt=55", "lmt=56")))
+        assertFalse(sameFile(a, b.replace("itag=140", "itag=141")))
+        assertFalse(sameFile(a, b.replace("&lmt=55", "")))
+        val noItag = "https://h/v?clen=1&lmt=2"
+        assertFalse(sameFile(noItag, noItag))
+    }
+
+    @Test
+    fun secondHostUsesSecondMnAndFvip() {
+        val url = "https://rr1---sn-8qj-nbo6d.googlevideo.com/videoplayback?id=1&mn=sn-8qj-nbo6d,sn-8qj-nboz&fvip=4&itag=140"
+        assertEquals(
+            "https://rr4---sn-8qj-nboz.googlevideo.com/videoplayback?id=1&mn=sn-8qj-nbo6d,sn-8qj-nboz&fvip=4&itag=140",
+            secondHost(url),
+        )
+    }
+
+    @Test
+    fun secondHostRefusesAnythingOdd() {
+        val ok = "https://rr1---sn-a.googlevideo.com/videoplayback?mn=sn-a,sn-b&fvip=3"
+        assertNotNull(secondHost(ok))
+        assertNull(secondHost("https://rr1---sn-a.googlevideo.com/v?mn=sn-a&fvip=3")) // one server only
+        assertNull(secondHost("https://rr1---sn-a.googlevideo.com/v?mn=sn-a,sn-b")) // no fvip
+        assertNull(secondHost("https://rr1---sn-a.googlevideo.com/v?mn=sn-a,xx-b&fvip=3")) // not sn-
+        assertNull(secondHost("https://rr1---sn-a.googlevideo.com/v?mn=sn-a,sn-b.evil.com&fvip=3"))
+        assertNull(secondHost("https://rr1---sn-a.googlevideo.com/v?mn=sn-a,sn-b&fvip=3a"))
+        assertNull(secondHost("http://rr1---sn-a.googlevideo.com/v?mn=sn-a,sn-b&fvip=3")) // not https
+        assertNull(secondHost("https://evil.com/v?mn=sn-a,sn-b&fvip=3"))
+        assertNull(secondHost("https://googlevideo.com.evil.com/v?mn=sn-a,sn-b&fvip=3"))
+        assertNull(secondHost("https://rr3---sn-b.googlevideo.com/v?mn=sn-a,sn-b&fvip=3")) // already there
     }
 }

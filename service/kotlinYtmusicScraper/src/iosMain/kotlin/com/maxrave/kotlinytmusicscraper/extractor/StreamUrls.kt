@@ -95,3 +95,56 @@ private fun queryEntries(url: String): List<Pair<String, String>> {
 
 /** Error text without its URLs: a googlevideo URL carries the listener's IP, and NSError text can quote it. */
 internal fun String?.withoutUrls(): String? = this?.replace(Regex("https?://\\S+"), "<url>")
+
+/** What happened to a client in this session, as far as the order cares. */
+internal enum class ClientEvent {
+    /** It produced the URL a song plays from: first next time. */
+    RESOLVED,
+
+    /** Its URL failed the mid-file check (start-only, cut off): last for the rest of the session, still tried. */
+    CUT_OFF,
+}
+
+/** [order] after [event] happened to [client]. Any other outcome (an error, a timeout) keeps the order, so it is not an event. */
+internal fun <T> reorderClients(
+    order: List<T>,
+    client: T,
+    event: ClientEvent,
+): List<T> {
+    if (client !in order) return order
+    val rest = order.filter { it != client }
+    return if (event == ClientEvent.RESOLVED) listOf(client) + rest else rest + client
+}
+
+/** True only when both URLs name an itag and itag, `clen` and `lmt` all match: the same bytes, whichever server serves them. */
+internal fun sameFile(
+    a: String,
+    b: String,
+): Boolean {
+    fun key(url: String): List<String?> =
+        listOf("itag", "clen", "lmt").map { name -> queryEntries(url).firstOrNull { it.first == name }?.second?.takeIf { it.isNotEmpty() } }
+    val ka = key(a)
+    val kb = key(b)
+    return ka[0] != null && ka == kb
+}
+
+private val SERVER_NAME = Regex("sn-[A-Za-z0-9-]+")
+private val DIGITS = Regex("[0-9]+")
+private val GOOGLEVIDEO_HOST = Regex("https://([A-Za-z0-9.-]+\\.googlevideo\\.com)(?=[/?#:]|$).*", RegexOption.DOT_MATCHES_ALL)
+
+/**
+ * The same googlevideo [url] on the second server it names: `mn` is a comma list of servers and `fvip`
+ * the rack number, giving `rr<fvip>---<second>.googlevideo.com`. Null when either is missing or
+ * malformed, the URL is not https on googlevideo.com, or that is already the host.
+ */
+internal fun secondHost(url: String): String? {
+    val match = GOOGLEVIDEO_HOST.matchEntire(url) ?: return null
+    val host = match.groupValues[1]
+    val entries = queryEntries(url)
+    val second = entries.firstOrNull { it.first == "mn" }?.second?.split(',')?.getOrNull(1) ?: return null
+    val fvip = entries.firstOrNull { it.first == "fvip" }?.second ?: return null
+    if (!SERVER_NAME.matches(second) || !DIGITS.matches(fvip)) return null
+    val newHost = "rr$fvip---$second.googlevideo.com"
+    if (newHost == host) return null
+    return "https://" + newHost + url.substring("https://".length + host.length)
+}

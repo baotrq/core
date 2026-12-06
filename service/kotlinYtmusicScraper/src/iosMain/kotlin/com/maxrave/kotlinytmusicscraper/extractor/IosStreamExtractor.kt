@@ -31,9 +31,17 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.concurrent.AtomicReference
+import kotlin.concurrent.Volatile
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 private const val TAG = "IosExtractor"
+
+/** One client gets 7 s (player request and CDN check); the whole resolve, retry included, 25 s. */
+private val CLIENT_LIMIT = 7.seconds
+private val TOTAL_LIMIT = 25.seconds
 
 private val VISITOR_DATA_REGEX = Regex("\"(Cg[A-Za-z0-9_%\\-]{20,}=*)\"")
 
@@ -111,24 +119,93 @@ internal class IosStreamExtractor(
     var lastClient: String? = null
         private set
 
+    /** How one client's attempt ended; only [Resolved] and [CutOff] change the session order. */
+    private sealed interface Attempt {
+        class Resolved(val urls: List<Pair<Int, String>>) : Attempt
+
+        /** An answer, but the CDN refused the URL past the start. */
+        data object CutOff : Attempt
+
+        /** Answered, nothing usable (not playable, no AAC, challenges unsolved). */
+        data object Declined : Attempt
+
+        /** Errored or timed out: nothing was learned about the client. */
+        data object NoAnswer : Attempt
+    }
+
+    private class Pass(val urls: List<Pair<Int, String>>?, val onlyNoAnswers: Boolean)
+
+    /** Client order for this process: the last winner first, a cut-off client last. */
+    private val order = AtomicReference(clients)
+
+    private fun record(
+        client: YouTubeClient,
+        event: ClientEvent,
+    ) {
+        while (true) {
+            val current = order.value
+            if (order.compareAndSet(current, reorderClients(current, client, event))) return
+        }
+    }
+
     suspend fun resolve(videoId: String): List<Pair<Int, String>> {
         val mark = TimeSource.Monotonic.markNow()
-        for (client in clients) {
-            try {
-                val webClient = client.clientName.startsWith("WEB")
-                val sts = if (webClient) engine.playerInfo()?.signatureTimestamp else null
-                val urls = resolveWith(client, videoId, signatureTimestamp = sts, mayAskForInfo = !webClient) ?: continue
-                lastClient = client.clientName
-                Logger.i(TAG, "$videoId resolved by ${client.clientName}: itags=${urls.map { it.first }} in ${mark.elapsedNow()}")
-                return urls
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Logger.w(TAG, "${client.clientName} failed for $videoId: ${e::class.simpleName}: ${e.message.withoutUrls()}")
+        pass(videoId, mark).let { first ->
+            first.urls?.let { return it }
+            // Every client failed. A new visitorData sometimes changes the answer; pointless when nothing answered at all.
+            if (!first.onlyNoAnswers && mark.elapsedNow() < TOTAL_LIMIT) {
+                val old = webVisitorData
+                webVisitorData = null
+                val second = pass(videoId, mark)
+                second.urls?.let { return it }
+                webVisitorData = old ?: webVisitorData // the retry did not help: keep what worked before
             }
         }
         Logger.w(TAG, "no client produced a playable AAC URL for $videoId")
         return emptyList()
+    }
+
+    private suspend fun pass(
+        videoId: String,
+        mark: TimeSource.Monotonic.ValueTimeMark,
+    ): Pass {
+        var attempts = 0
+        var noAnswers = 0
+        for (client in order.value) {
+            val remaining = TOTAL_LIMIT - mark.elapsedNow()
+            if (remaining <= Duration.ZERO) break
+            attempts++
+            val attempt =
+                try {
+                    withTimeoutOrNull(minOf(CLIENT_LIMIT, remaining)) { attemptWith(client, videoId) } ?: Attempt.NoAnswer
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Logger.w(TAG, "${client.clientName} failed for $videoId: ${e::class.simpleName}: ${e.message.withoutUrls()}")
+                    Attempt.NoAnswer
+                }
+            when (attempt) {
+                is Attempt.Resolved -> {
+                    record(client, ClientEvent.RESOLVED)
+                    lastClient = client.clientName
+                    Logger.i(TAG, "$videoId resolved by ${client.clientName}: itags=${attempt.urls.map { it.first }} in ${mark.elapsedNow()}")
+                    return Pass(attempt.urls, false)
+                }
+                Attempt.CutOff -> record(client, ClientEvent.CUT_OFF)
+                Attempt.NoAnswer -> noAnswers++
+                Attempt.Declined -> Unit
+            }
+        }
+        return Pass(null, attempts > 0 && noAnswers == attempts)
+    }
+
+    private suspend fun attemptWith(
+        client: YouTubeClient,
+        videoId: String,
+    ): Attempt {
+        val webClient = client.clientName.startsWith("WEB")
+        val sts = if (webClient) engine.playerInfo()?.signatureTimestamp else null
+        return resolveWith(client, videoId, signatureTimestamp = sts, mayAskForInfo = !webClient)
     }
 
     private suspend fun resolveWith(
@@ -136,18 +213,18 @@ internal class IosStreamExtractor(
         videoId: String,
         signatureTimestamp: Int?,
         mayAskForInfo: Boolean,
-    ): List<Pair<Int, String>>? {
+    ): Attempt {
         val root = requestPlayer(client, videoId, signatureTimestamp, visitorDataFor(client))
         val status = root["playabilityStatus"]?.jsonObject?.get("status")?.jsonPrimitive?.contentOrNull
         if (status != "OK") {
             Logger.w(TAG, "${client.clientName} playabilityStatus=$status")
-            return null
+            return Attempt.Declined
         }
         val adaptive = root["streamingData"]?.jsonObject?.get("adaptiveFormats") as? JsonArray
         val formats = selectAacFormats(adaptive)
         if (formats.isEmpty()) {
             Logger.w(TAG, "${client.clientName}: no AAC formats")
-            return null
+            return Attempt.Declined
         }
 
         // Open ciphers, collect what must be solved.
@@ -186,14 +263,15 @@ internal class IosStreamExtractor(
         if (urls.isEmpty()) {
             Logger.w(TAG, "${client.clientName}: could not solve challenges (sig=${signatures.size} n=${nValues.size})")
             engine.invalidate()
-            return null
+            return Attempt.Declined
         }
         if (!isServed(urls.first().second, client)) {
             Logger.w(TAG, "${client.clientName}: CDN refused the URL for itag ${urls.first().first}")
-            engine.invalidate()
-            return null
+            // Only a URL the engine unscrambled can be wrong because of a stale player; a plain one says nothing about it.
+            if (signatures.isNotEmpty() || nValues.isNotEmpty()) engine.invalidate()
+            return Attempt.CutOff
         }
-        return urls
+        return Attempt.Resolved(urls)
     }
 
     private var playerId: String? = null
@@ -246,6 +324,7 @@ internal class IosStreamExtractor(
         return json.parseToJsonElement(text).jsonObject
     }
 
+    @Volatile
     private var webVisitorData: String? = null
 
     /** Web clients are refused ("page needs to be reloaded") without a visitorData; music.youtube.com hands one out. */
