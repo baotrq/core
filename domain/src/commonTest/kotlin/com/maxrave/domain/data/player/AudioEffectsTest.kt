@@ -136,7 +136,7 @@ class AudioEffectsTest {
     }
 
     @Test
-    fun `impulse length is pre-delay plus rt60, capped at four seconds`() {
+    fun `impulse length is pre-delay plus rt60 capped at four seconds`() {
         ReverbPreset.entries.forEach { preset ->
             val impulse = ReverbImpulseResponse.generate(preset)
             val cappedMs = minOf(preset.preDelayMs + preset.rt60Ms, 4_000)

@@ -1,5 +1,7 @@
 package com.maxrave.domain.data.player
 
+import kotlin.concurrent.Volatile
+
 /**
  * Whether the device is on a metered connection right now, for choosing a stream's quality.
  *

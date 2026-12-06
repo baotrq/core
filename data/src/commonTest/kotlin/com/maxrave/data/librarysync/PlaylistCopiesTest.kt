@@ -17,7 +17,7 @@ class PlaylistCopiesTest {
     }
 
     @Test
-    fun `a song more, a song less or another song does not match`() {
+    fun `a song more a song less or another song does not match`() {
         val key = songSetKey(listOf("a", "b", "c"))
         assertNotEquals(key, songSetKey(listOf("a", "b")))
         assertNotEquals(key, songSetKey(listOf("a", "b", "c", "d")))
@@ -30,7 +30,7 @@ class PlaylistCopiesTest {
     }
 
     @Test
-    fun `every device keeps the copy linked to YouTube, then the smallest syncId`() {
+    fun `every device keeps the copy linked to YouTube then the smallest syncId`() {
         val plain = LocalPlaylistEntity(id = 1, title = "abcvz", syncId = "b")
         val smallest = LocalPlaylistEntity(id = 9, title = "abcvz", syncId = "a")
         val linked = LocalPlaylistEntity(id = 5, title = "abcvz", syncId = "c", youtubePlaylistId = "PL1")

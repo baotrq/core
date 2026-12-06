@@ -1,5 +1,6 @@
 package com.maxrave.domain.mediaservice.handler
 
+import kotlin.concurrent.Volatile
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.withTimeoutOrNull
 
