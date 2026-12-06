@@ -28,3 +28,7 @@ object BrotliEncoder : ContentEncoder {
 }
 
 actual fun createBrotliEncoder(): ContentEncoder = BrotliEncoder
+
+actual fun io.ktor.client.plugins.compression.ContentEncodingConfig.brotli(quality: Float?) {
+    customEncoder(createBrotliEncoder(), quality)
+}
