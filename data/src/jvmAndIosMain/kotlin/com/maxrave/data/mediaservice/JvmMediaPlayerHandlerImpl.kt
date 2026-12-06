@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalAtomicApi::class)
+
 package com.maxrave.data.mediaservice
 
 import com.maxrave.common.ASC
@@ -19,9 +21,6 @@ import com.maxrave.common.SponsorBlockType
 import com.maxrave.common.TITLE
 import com.maxrave.data.db.Converters
 import com.maxrave.data.lastfm.LastfmScrobbler
-import com.maxrave.data.mediaservice.mac.MacOSMediaIntegration
-import com.maxrave.data.mediaservice.mac.MacOSRemoteCommandListener
-import com.maxrave.data.mediaservice.mac.NowPlayingInfo
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
@@ -82,6 +81,7 @@ import com.my.kizzy.DiscordRPC
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -111,17 +111,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.koin.mp.KoinPlatform.getKoin
-import org.simpmusic.nowplayingcenter.NPYC
-import org.simpmusic.nowplayingcenter.domain.NowPlayingListener
-import org.simpmusic.nowplayingcenter.domain.Platform
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 private val TAG = "JvmMediaPlayerHandler"
+
+// Origin for the smoothing clock: only differences of its readings are used.
+private val monotonicOrigin = TimeSource.Monotonic.markNow()
 
 // Ceiling on how far the published position may run ahead of the last real reading from mpv.
 // Sized just above the largest staircase step measured on this machine (~520 ms), so an ordinary
@@ -145,6 +149,7 @@ class JvmMediaPlayerHandlerImpl(
     private val localPlaylistRepository: LocalPlaylistRepository,
     private val analyticsRepository: AnalyticsRepository,
     private val coroutineScope: CoroutineScope,
+    private val systemMediaControls: SystemMediaControls,
 ) : MediaPlayerHandler,
     MediaPlayerListener {
     private val backgroundScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -179,7 +184,7 @@ class JvmMediaPlayerHandlerImpl(
 
     private fun smoothedPosition(rawMs: Long): Long {
         val playing = _controlState.value.isPlaying
-        val nowNanos = System.nanoTime()
+        val nowNanos = monotonicOrigin.elapsedNow().inWholeNanoseconds
         val resync =
             !playing ||
                 smoothAnchorMs < 0L ||
@@ -201,42 +206,6 @@ class JvmMediaPlayerHandlerImpl(
         val publishedMs = maxOf(smoothLastPublishedMs, predictedMs)
         smoothLastPublishedMs = publishedMs
         return publishedMs
-    }
-
-    // Linux (MPRIS) and Windows (SMTC) both go through NPYC/JMTC; macOS uses the
-    // dedicated MacOSMediaIntegration below. runCatching keeps a failed native
-    // init from taking down the whole handler — every nypc call site is already
-    // null-safe, so a null here simply disables system media controls.
-    private val nypc =
-        if (getPlatform() is Platform.Linux || getPlatform() is Platform.Windows) {
-            runCatching { NPYC(getPlatform()) }.getOrNull()
-        } else {
-            null
-        }
-
-    // macOS Media Integration (Now Playing Center + Remote Command Center)
-    private val macOSMediaIntegration: MacOSMediaIntegration? by lazy {
-        if (MacOSMediaIntegration.isSupported()) {
-            MacOSMediaIntegration.getInstance()
-        } else {
-            null
-        }
-    }
-
-    private fun getPlatform(): Platform {
-        val os = System.getProperty("os.name").lowercase()
-        return if (os.contains("win")) {
-            Platform.Windows
-        } else if (os.contains("mac")) {
-            Platform.MacOs
-        } else {
-            Platform.Linux(
-                "SimpMusic",
-                // MPRIS DesktopEntry: GNOME takes the media widget's icon from "<this>.desktop",
-                // so it must name the file the AppImage's AppRun installs (desktopApp/build.gradle.kts).
-                "com-maxrave-simpmusic-MainKt",
-            )
-        }
     }
 
     override val player: MediaPlayerInterface = getKoin().get()
@@ -533,8 +502,8 @@ class JvmMediaPlayerHandlerImpl(
         }
         player.volume = runBlocking { dataStoreManager.playerVolume.first() }
         mayBeRestoreQueue()
-        nypc?.setListener(
-            object : NowPlayingListener {
+        systemMediaControls.setCommandListener(
+            object : SystemMediaCommandListener {
                 override fun onPlayPause() {
                     coroutineScope.launch {
                         onPlayerEvent(PlayerEvent.PlayPause)
@@ -558,10 +527,31 @@ class JvmMediaPlayerHandlerImpl(
                         onPlayerEvent(PlayerEvent.Stop)
                     }
                 }
+
+                override fun onSeekForward() {
+                    coroutineScope.launch {
+                        onPlayerEvent(PlayerEvent.Forward)
+                    }
+                }
+
+                override fun onSeekBackward() {
+                    coroutineScope.launch {
+                        onPlayerEvent(PlayerEvent.Backward)
+                    }
+                }
+
+                override fun onSeekTo(positionSeconds: Double) {
+                    coroutineScope.launch {
+                        player.seekTo((positionSeconds * 1000).toLong())
+                        // Mirrors the Forward/Backward RPC refresh: a scrub moves the
+                        // position, so Discord's client-side timestamps need refreshing too.
+                        if (controlState.value.isPlaying) {
+                            nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
+                        }
+                    }
+                }
             },
         )
-        // Initialize macOS media integration
-        initializeMacOSMediaIntegration()
         coroutineScope.launch {
             val controlStateJob =
                 launch {
@@ -828,13 +818,21 @@ class JvmMediaPlayerHandlerImpl(
                     // Launched separately: "now playing" is a network round trip, and this job
                     // still has the rest of the track state to publish.
                     coroutineScope.launch { lastfmScrobbler.onTrackStarted(song) }
-                    nypc?.setNowPlaying(
-                        song.title,
-                        song.artistName?.joinToString(", ") ?: "",
-                        song.albumName ?: "",
-                        song.thumbnails,
+                    systemMediaControls.setNowPlaying(
+                        SystemNowPlaying(
+                            title = song.title,
+                            artists = song.artistName,
+                            album = song.albumName,
+                            artworkUrl = song.thumbnails,
+                            durationSeconds = getPlayerDuration() / 1000.0,
+                            elapsedSeconds = player.contentPosition / 1000.0,
+                            queueIndex = player.currentMediaItemIndex,
+                            queueCount = queueData.value.data.listTracks.size,
+                            hasNext = _controlState.value.isNextAvailable,
+                            hasPrevious = _controlState.value.isPreviousAvailable,
+                            canSeek = getPlayerDuration() > 0,
+                        ),
                     )
-                    updateMacOSNowPlayingInfo(song)
                 }
                 songEntityJob?.cancel()
                 songEntityJob =
@@ -1000,14 +998,12 @@ class JvmMediaPlayerHandlerImpl(
                                 queueData.value.data.playlistId?.isEndlessQueueId() == true
                         ),
             )
-        coroutineScope.launch {
-            nypc?.setButtonEnabled(
-                isPlaying = controlState.value.isPlaying,
-                canGoNext = controlState.value.isNextAvailable,
-                canGoPrevious = controlState.value.isPreviousAvailable,
-            )
-        }
-        updateMacOSCommandsEnabled()
+        systemMediaControls.setCommandsEnabled(
+            isPlaying = controlState.value.isPlaying,
+            hasNext = _controlState.value.isNextAvailable,
+            hasPrevious = _controlState.value.isPreviousAvailable,
+            canSeek = getPlayerDuration() > 0,
+        )
     }
 
     private fun addMediaItemNotSet(
@@ -1102,7 +1098,7 @@ class JvmMediaPlayerHandlerImpl(
                     val intervalMs = if (AppOnScreen.onScreen.value) tickIntervalMs else OFF_SCREEN_TICK_MS
                     delay(intervalMs.milliseconds)
                     _simpleMediaState.value = SimpleMediaState.Progress(smoothedPosition(player.currentPosition))
-                    updateMacOSElapsedTime()
+                    systemMediaControls.setElapsed(player.currentPosition / 1000.0, 1.0)
                     sinceLastPositionSaveMs += intervalMs
                     if (sinceLastPositionSaveMs >= positionPersistIntervalMs) {
                         sinceLastPositionSaveMs = 0
@@ -2709,10 +2705,7 @@ class JvmMediaPlayerHandlerImpl(
 
     override fun release() {
         Logger.w("ServiceHandler", "Starting release process")
-        nypc?.removeListener()
-        // Release macOS media integration
-        clearMacOSNowPlayingInfo()
-        macOSMediaIntegration?.release()
+        systemMediaControls.release()
         try {
             if (discordRPC?.isRpcRunning() == true) {
                 discordRPC?.closeRPC()
@@ -2841,7 +2834,7 @@ class JvmMediaPlayerHandlerImpl(
             }
         }
         updateNextPreviousTrackAvailability()
-        updateMacOSPlaybackState(isPlaying)
+        systemMediaControls.setPlaying(isPlaying)
     }
 
     override fun onSeeked(positionMs: Long) {
@@ -2944,7 +2937,7 @@ class JvmMediaPlayerHandlerImpl(
             // Grab the sequence number as the FIRST statement — before any suspension point — so it
             // reflects true event order. A monotonic counter (not wall-clock time) so an NTP/manual
             // clock step backward can't freeze the ordering guard in the sender (Fix A).
-            val seq = rpcEventSeq.incrementAndGet()
+            val seq = rpcEventSeq.incrementAndFetch()
             val snapshot =
                 RpcSnapshot(
                     song = song,
@@ -3143,7 +3136,7 @@ class JvmMediaPlayerHandlerImpl(
      * snapshots from before the cut, arrive first.
      */
     private fun trimRadioHistoryIfNeeded() {
-        if (radioTrimInFlight.get()) return
+        if (radioTrimInFlight.load()) return
         val data = queueData.value.data
         if (!RadioQueueTrim.appliesTo(data.playlistType, data.playlistId)) return
         // Shuffle splits the two index spaces: `currentMediaItemIndex` and the indices
@@ -3169,7 +3162,7 @@ class JvmMediaPlayerHandlerImpl(
      * guess made from a later timeline event.
      */
     private fun onRadioHistoryRemoved(removedIds: List<String>) {
-        radioTrimInFlight.set(false)
+        radioTrimInFlight.store(false)
         if (removedIds.isEmpty()) return
         var cut = false
         _queueData.update { state ->
@@ -3185,153 +3178,5 @@ class JvmMediaPlayerHandlerImpl(
             // user has just started. If this log shows up in practice, reconcile by id once it settles.
             Logger.e(TAG, "Radio trim: the ${removedIds.size} tracks the player dropped no longer lead the queue")
         }
-    }
-
-    /**
-     * Initialize macOS Now Playing Center and Remote Command Center
-     */
-    private fun initializeMacOSMediaIntegration() {
-        macOSMediaIntegration?.let { integration ->
-            if (integration.initialize()) {
-                integration.setRemoteCommandListener(
-                    object : MacOSRemoteCommandListener {
-                        override fun onPlay() {
-                            Logger.d(TAG, "macOS Remote: Play")
-                            coroutineScope.launch {
-                                onPlayerEvent(PlayerEvent.PlayPause)
-                            }
-                        }
-
-                        override fun onPause() {
-                            Logger.d(TAG, "macOS Remote: Pause")
-                            coroutineScope.launch {
-                                onPlayerEvent(PlayerEvent.PlayPause)
-                            }
-                        }
-
-                        override fun onTogglePlayPause() {
-                            Logger.d(TAG, "macOS Remote: Toggle Play/Pause")
-                            coroutineScope.launch {
-                                onPlayerEvent(PlayerEvent.PlayPause)
-                            }
-                        }
-
-                        override fun onStop() {
-                            Logger.d(TAG, "macOS Remote: Stop")
-                            coroutineScope.launch {
-                                onPlayerEvent(PlayerEvent.Stop)
-                            }
-                        }
-
-                        override fun onNextTrack() {
-                            Logger.d(TAG, "macOS Remote: Next Track")
-                            coroutineScope.launch {
-                                onPlayerEvent(PlayerEvent.Next)
-                            }
-                        }
-
-                        override fun onPreviousTrack() {
-                            Logger.d(TAG, "macOS Remote: Previous Track")
-                            coroutineScope.launch {
-                                onPlayerEvent(PlayerEvent.Previous)
-                            }
-                        }
-
-                        override fun onSeekForward() {
-                            Logger.d(TAG, "macOS Remote: Seek Forward")
-                            coroutineScope.launch {
-                                onPlayerEvent(PlayerEvent.Forward)
-                            }
-                        }
-
-                        override fun onSeekBackward() {
-                            Logger.d(TAG, "macOS Remote: Seek Backward")
-                            coroutineScope.launch {
-                                onPlayerEvent(PlayerEvent.Backward)
-                            }
-                        }
-
-                        override fun onChangePlaybackPosition(positionSeconds: Double) {
-                            Logger.d(TAG, "macOS Remote: Seek to ${positionSeconds}s")
-                            coroutineScope.launch {
-                                player.seekTo((positionSeconds * 1000).toLong())
-                                // Mirrors the Forward/Backward RPC refresh: a scrub moves the
-                                // position, so Discord's client-side timestamps need refreshing too.
-                                if (controlState.value.isPlaying) {
-                                    nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
-                                }
-                            }
-                        }
-                    },
-                )
-                Logger.d(TAG, "macOS media integration initialized successfully")
-            }
-        }
-    }
-    // ========== macOS Now Playing Integration ==========
-
-    /**
-     * Update macOS Now Playing info with current media item
-     */
-    private fun updateMacOSNowPlayingInfo(songEntity: SongEntity) {
-        macOSMediaIntegration?.updateNowPlayingInfo(
-            NowPlayingInfo(
-                title = songEntity.title,
-                artist = songEntity.artistName?.connectArtists() ?: "Unknown Artist",
-                album = songEntity.albumName ?: "",
-                durationSeconds = getPlayerDuration() / 1000.0,
-                elapsedTimeSeconds = player.contentPosition / 1000.0,
-                playbackRate = 1.0,
-                artworkUrl = songEntity.thumbnails,
-                queueIndex = player.currentMediaItemIndex,
-                queueCount = queueData.value.data.listTracks.size,
-            ),
-        )
-
-        // Update remote command buttons enabled state
-        updateMacOSCommandsEnabled()
-
-        // Load artwork asynchronously
-        val artworkUrl = songEntity.thumbnails
-        if (!artworkUrl.isNullOrEmpty()) {
-            coroutineScope.launch {
-                macOSMediaIntegration?.loadAndSetArtwork(artworkUrl)
-            }
-        }
-    }
-
-    /**
-     * Update macOS Now Playing playback state
-     */
-    private fun updateMacOSPlaybackState(isPlaying: Boolean) {
-        macOSMediaIntegration?.updatePlaybackState(isPlaying)
-    }
-
-    /**
-     * Update macOS remote command buttons enabled state
-     */
-    private fun updateMacOSCommandsEnabled() {
-        val hasNext = _controlState.value.isNextAvailable
-        val hasPrevious = _controlState.value.isPreviousAvailable
-        val canSeek = getPlayerDuration() > 0
-        macOSMediaIntegration?.updateCommandsEnabled(
-            hasNext = hasNext,
-            hasPrevious = hasPrevious,
-            canSeek = canSeek,
-        )
-    }
-
-    /**
-     * Update macOS Now Playing elapsed time (called periodically)
-     */
-    private fun updateMacOSElapsedTime() {
-        macOSMediaIntegration?.updateElapsedTime(player.currentPosition / 1000.0, 1.0)
-    }
-
-    /**
-     * Clear macOS Now Playing info
-     */
-    private fun clearMacOSNowPlayingInfo() {
-        macOSMediaIntegration?.clearNowPlayingInfo()
     }
 }

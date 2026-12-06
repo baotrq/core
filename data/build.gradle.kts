@@ -66,6 +66,17 @@ kotlin {
         implementation(platform(libs.koin.bom))
     }
 
+    // The player handler is shared by Desktop and iOS (docs/ios-port-plan.md, step 7): jvmAndIosMain
+    // sits between commonMain and jvmMain/iosMain. Android keeps its own handler and does not see it.
+    applyDefaultHierarchyTemplate {
+        common {
+            group("jvmAndIos") {
+                withJvm()
+                group("ios")
+            }
+        }
+    }
+
     sourceSets {
         commonMain {
             dependencies {
@@ -130,6 +141,9 @@ kotlin {
                 // part of KMP’s default source set hierarchy. Note that this source set depends
                 // on common by default and will correctly pull the iOS artifacts of any
                 // KMP dependencies declared in commonMain.
+                // The audio byte loader (Ktor Darwin, through ktorExt's engine factory).
+                implementation(projects.ktorExt)
+                implementation(libs.ktor.client.core)
             }
         }
 

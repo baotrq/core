@@ -81,7 +81,7 @@ internal fun rebuildUrl(
 }
 
 /** The `clen` (content length in bytes) query value, or null. */
-internal fun contentLengthOfUrl(url: String): Long? = queryEntries(url).firstOrNull { it.first == "clen" }?.second?.toLongOrNull()
+fun contentLengthOfUrl(url: String): Long? = queryEntries(url).firstOrNull { it.first == "clen" }?.second?.toLongOrNull()
 
 private fun queryEntries(url: String): List<Pair<String, String>> {
     val q = url.indexOf('?')
@@ -94,7 +94,7 @@ private fun queryEntries(url: String): List<Pair<String, String>> {
 }
 
 /** Error text without its URLs: a googlevideo URL carries the listener's IP, and NSError text can quote it. */
-internal fun String?.withoutUrls(): String? = this?.replace(Regex("https?://\\S+"), "<url>")
+fun String?.withoutUrls(): String? = this?.replace(Regex("https?://\\S+"), "<url>")
 
 /** What happened to a client in this session, as far as the order cares. */
 internal enum class ClientEvent {
@@ -117,7 +117,7 @@ internal fun <T> reorderClients(
 }
 
 /** True only when both URLs name an itag and itag, `clen` and `lmt` all match: the same bytes, whichever server serves them. */
-internal fun sameFile(
+fun sameFile(
     a: String,
     b: String,
 ): Boolean {
@@ -137,7 +137,7 @@ private val GOOGLEVIDEO_HOST = Regex("https://([A-Za-z0-9.-]+\\.googlevideo\\.co
  * the rack number, giving `rr<fvip>---<second>.googlevideo.com`. Null when either is missing or
  * malformed, the URL is not https on googlevideo.com, or that is already the host.
  */
-internal fun secondHost(url: String): String? {
+fun secondHost(url: String): String? {
     val match = GOOGLEVIDEO_HOST.matchEntire(url) ?: return null
     val host = match.groupValues[1]
     val entries = queryEntries(url)

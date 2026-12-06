@@ -17,4 +17,5 @@ actual fun createMediaServiceHandler(
         localPlaylistRepository = localPlaylistRepository,
         analyticsRepository = analyticsRepository,
         coroutineScope = coroutineScope,
+        systemMediaControls = JvmSystemMediaControls(coroutineScope),
     )

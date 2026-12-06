@@ -1,8 +1,8 @@
 package com.maxrave.data.di.loader
 
 import com.maxrave.common.Config
+import com.maxrave.data.mediaservice.ios.IosAvPlayerAdapter
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
-import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.repository.CacheRepository
 import kotlinx.coroutines.CoroutineScope
@@ -23,8 +23,8 @@ actual fun loadMediaService() {
             single<CoroutineScope>(qualifier = named(Config.SERVICE_SCOPE)) {
                 CoroutineScope(Dispatchers.Main + SupervisorJob())
             }
-            // Placeholders until the AVPlayer backend and downloads exist (docs/ios-port-plan.md, step 7).
-            single<MediaPlayerInterface> { get<MediaPlayerHandler>().player }
+            // The AVPlayer backend; downloads and the stream cache are still placeholders.
+            single<MediaPlayerInterface> { IosAvPlayerAdapter(get(), get()) }
             single<CacheRepository> {
                 object : CacheRepository {
                     override suspend fun getCacheSize(cacheName: String): Long = 0L
