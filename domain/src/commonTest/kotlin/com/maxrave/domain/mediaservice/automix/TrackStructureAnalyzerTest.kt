@@ -53,7 +53,7 @@ class TrackStructureAnalyzerTest {
     }
 
     @Test
-    fun `reads tempo silent edges the intro and where the music ends`() {
+    fun `reads tempo, silent edges, the intro and where the music ends`() {
         val structure = assertNotNull(TrackStructureAnalyzer.analyze(synth()))
 
         assertTrue(abs(structure.bpm - 120.0) < 1.0, "bpm ${structure.bpm}")
@@ -94,7 +94,7 @@ class TrackStructureAnalyzerTest {
     }
 
     @Test
-    fun `stored results round trip and an empty file reads as unusable`() {
+    fun `stored results round trip, and an empty file reads as unusable`() {
         val structure = assertNotNull(TrackStructureAnalyzer.analyze(synth()))
         assertEquals(structure, TrackStructure.decode(structure.encode()))
         assertNull(TrackStructure.decode(""))

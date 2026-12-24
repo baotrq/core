@@ -5,5 +5,6 @@ import io.ktor.util.ContentEncoder
 
 expect fun createBrotliEncoder(): ContentEncoder
 
-/** Offers Brotli to the server where this platform can decode it; iOS has no decoder and offers nothing. */
-expect fun ContentEncodingConfig.brotli(quality: Float? = null)
+fun ContentEncodingConfig.brotli(quality: Float? = null) {
+    customEncoder(createBrotliEncoder(), quality)
+}

@@ -2,10 +2,8 @@ package com.maxrave.data.db
 
 import DatabaseDao
 import androidx.room.AutoMigration
-import androidx.room.ConstructedBy
 import androidx.room.Database
 import androidx.room.RoomDatabase
-import androidx.room.RoomDatabaseConstructor
 import androidx.room.TypeConverters
 import androidx.room.execSQL
 import androidx.room.useWriterConnection
@@ -110,7 +108,6 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
     ],
 )
 @TypeConverters(Converters::class)
-@ConstructedBy(MusicDatabaseConstructor::class)
 abstract class MusicDatabase : RoomDatabase() {
     abstract fun getDatabaseDao(): DatabaseDao
 
@@ -149,12 +146,3 @@ abstract class MusicDatabase : RoomDatabase() {
 expect fun getDatabaseBuilder(converters: Converters): RoomDatabase.Builder<MusicDatabase>
 
 expect fun getDatabasePath(): String
-
-/**
- * Room's code generator writes the `actual` of this for every target. Kotlin/Native has no reflection,
- * so without it `Room.databaseBuilder<MusicDatabase>()` cannot create the database on iOS.
- */
-@Suppress("KotlinNoActualForExpect")
-expect object MusicDatabaseConstructor : RoomDatabaseConstructor<MusicDatabase> {
-    override fun initialize(): MusicDatabase
-}
