@@ -103,6 +103,7 @@ import okio.buffer
 import okio.use
 import kotlin.random.Random
 import kotlin.time.ExperimentalTime
+import io.ktor.client.plugins.ResponseException
 
 private const val TAG = "YouTubeScraperClient"
 private const val DOWNLOAD_USER_AGENT =
@@ -524,6 +525,9 @@ class Ytmusic {
             httpClient.head(url).status.value
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (refused: ResponseException) {
+            // The client throws on a 4xx/5xx. That is an answer; null is kept for getting none.
+            refused.response.status.value
         } catch (e: Exception) {
             null
         }

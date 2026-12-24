@@ -138,11 +138,17 @@ import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
+import kotlin.time.ComparableTimeMark
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeSource
 
 private const val TAG = "YouTubeScraper"
 
 // The tag Android's Extractor logs under, so a tier reads the same on every platform.
 private const val EXTRACTOR_TAG = "Extractor"
+
+/** How long the account's own links are left alone once YouTube has refused them. */
+private val WEB_REMIX_REST = 30.minutes
 
 /**
  * Special thanks to [z-huang/InnerTune](https://github.com/z-huang/InnerTune)
@@ -196,6 +202,7 @@ class YouTube {
     var cookie: String?
         get() = ytMusic.cookie
         set(value) {
+            if (value != ytMusic.cookie) webRemixRefused = null
             ytMusic.cookie = value
         }
 
@@ -1677,11 +1684,17 @@ class YouTube {
                 .mapNotNull { it.url }
         val randomUrl = links.randomOrNull() ?: throw RuntimeException("No URL found")
         if (ytMusic.is403Url(randomUrl)) {
-            Logger.d(EXTRACTOR_TAG, "YouTube NewPipe No URL Found")
-            throw RuntimeException("No URL found")
+            // Fork: one refused link used to fail the song outright. BravePipe asks YouTube afresh and
+            // without the account, so it is worth one try before giving up.
+            Logger.i(EXTRACTOR_TAG, "$videoId: a link was refused, asking BravePipe")
+            val brave = braveTier(videoId, cpn)?.takeIf { it.streamingData != null } ?: throw RuntimeException("No URL found")
+            return Triple(cpn, brave, type)
         }
         return Triple(cpn, ordered, type)
     }
+
+    /** Until when the account's own links are skipped, after both ways of decoding them were refused. */
+    private var webRemixRefused: ComparableTimeMark? = null
 
     /**
      * One PipePipe extraction (`YoutubeStreamExtractor.onFetchPage` + `extractDirectFormats`): its
@@ -1702,7 +1715,30 @@ class YouTube {
                 ExtractSource.record(videoId, "PipePipe · $tier · live")
                 return visionOs
             }
-            val remix = webRemixFormats(ytMusic, videoId, cipher) ?: throw RuntimeException("WEB_REMIX links could not be decoded")
+            val asked =
+                if (webRemixRefused?.hasPassedNow() == false) {
+                    WebRemixFormats(emptyList(), null)
+                } else {
+                    webRemixFormats(ytMusic, videoId, cipher) ?: throw RuntimeException("WEB_REMIX links could not be decoded")
+                }
+            // Fork: the account's links come first and so are the ones played, but the check below picks
+            // any link, the anonymous ones included, and so passed songs whose own link YouTube refuses.
+            val accountLink = asked.formats.firstOrNull { it.itag in ITAG.AUDIO && it.url != null }?.url
+            val accountStatus = accountLink?.let { ytMusic.headStatus(it) }
+            // No answer at all is the network, not a refusal.
+            if (accountLink != null && accountStatus == null) return null
+            val refused = accountStatus != null && accountStatus !in 200..299
+            if (refused && cipher == NativeCipher.LOCAL) {
+                // Perhaps only the device's table is stale: the next tier decodes the same links elsewhere.
+                Logger.i(EXTRACTOR_TAG, "$videoId: account link answered $accountStatus, decoding again")
+                invalidateLocalCipher()
+                return null
+            }
+            if (refused) {
+                Logger.i(EXTRACTOR_TAG, "$videoId: account links refused ($accountStatus), using anonymous ones for a while")
+                webRemixRefused = TimeSource.Monotonic.markNow() + WEB_REMIX_REST
+            }
+            val remix = if (refused) WebRemixFormats(emptyList(), null) else asked
             val data = visionOs.streamingData ?: throw RuntimeException("YouTube streaming data is missing")
             val merged = visionOs.copy(streamingData = data.copy(adaptiveFormats = remix.formats + data.adaptiveFormats))
             val links = merged.streamingData?.adaptiveFormats.orEmpty().mapNotNull { f -> f.url?.let { f.itag to it } }
