@@ -7,10 +7,12 @@ enum class LyricsSource(
     val hasWordTimes: Boolean,
 ) {
     SIMPMUSIC("simpmusic", true),
+
+    // Fork: second in the default order, ahead of upstream's: Apple Music's own word timing, filed by ISRC.
+    LRC_RED("lrc_red", true),
     SPOTIFY("spotify", false),
     LRCLIB("lrclib", true),
     BETTER_LYRICS("better_lyrics", true),
-    LRC_RED("lrc_red", true),
     KUGOU("kugou", true),
     NETEASE("netease", true),
     YOUTUBE("youtube", false),

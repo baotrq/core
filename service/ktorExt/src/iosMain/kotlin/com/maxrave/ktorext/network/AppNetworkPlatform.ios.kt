@@ -19,20 +19,25 @@ import platform.Foundation.NSURLCredentialPersistence
 import platform.Foundation.NSURLSessionAuthChallengeDisposition
 import platform.Foundation.NSURLSessionAuthChallengeUseCredential
 import platform.Foundation.create
-import platform.Network.NW_DEFAULT_PRIVACY_CONTEXT
 import platform.Network.nw_endpoint_create_host
-import platform.Network.nw_endpoint_create_url
-import platform.Network.nw_privacy_context_flush_cache
-import platform.Network.nw_privacy_context_require_encrypted_name_resolution
 import platform.Network.nw_proxy_config_add_excluded_domain
 import platform.Network.nw_proxy_config_create_http_connect
 import platform.Network.nw_proxy_config_create_socksv5
 import platform.Network.nw_proxy_config_set_username_and_password
 import platform.Network.nw_proxy_config_t
-import platform.Network.nw_resolver_config_add_server_address
-import platform.Network.nw_resolver_config_create_https
 import platform.Network.proxyConfigurations
 import platform.WebKit.WKWebsiteDataStore
+
+/**
+ * Sets the resolver every connection of this app must use, or none with a null url. Installed by the app
+ * at launch, before the settings are read, and implemented in Swift: the C API needs
+ * NW_DEFAULT_PRIVACY_CONTEXT, and reading that constant from Kotlin/Native throws an NSException nothing
+ * can catch, which ended the app at every launch once a proxy, Secure DNS or "Downloaded music only" was
+ * saved (upstream #3131).
+ */
+var secureDnsHook: ((url: String?, serverAddresses: List<String>) -> Unit)? = null
+
+private var secureDnsUrl: String? = null
 
 /**
  * Secure DNS on iOS is Apple's own per-app setting: every connection made through the default privacy
@@ -41,16 +46,10 @@ import platform.WebKit.WKWebsiteDataStore
  */
 internal actual fun onNetworkSettingsChanged(settings: NetworkSettings) {
     val url = settings.dohUrl
-    if (url == null) {
-        nw_privacy_context_require_encrypted_name_resolution(NW_DEFAULT_PRIVACY_CONTEXT, false, null)
-    } else {
-        val resolver = nw_resolver_config_create_https(nw_endpoint_create_url(url))
-        DohProvider.forUrl(url)?.bootstrap?.forEach { address ->
-            nw_resolver_config_add_server_address(resolver, nw_endpoint_create_host(address, "443"))
-        }
-        nw_privacy_context_require_encrypted_name_resolution(NW_DEFAULT_PRIVACY_CONTEXT, true, resolver)
-    }
-    nw_privacy_context_flush_cache(NW_DEFAULT_PRIVACY_CONTEXT)
+    // The other network settings come through here too, and leave the resolver as it is.
+    if (url == secureDnsUrl) return
+    secureDnsUrl = url
+    secureDnsHook?.invoke(url, url?.let { DohProvider.forUrl(it) }?.bootstrap.orEmpty())
 }
 
 internal actual fun plainEngine(): HttpClientEngineFactory<HttpClientEngineConfig> = Darwin

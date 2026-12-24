@@ -15,6 +15,8 @@ import com.maxrave.data.librarysync.SyncEngine
 import com.maxrave.data.librarysync.SyncedSettings
 import com.maxrave.data.loginsync.LoginSyncSenderRepositoryImpl
 import com.maxrave.data.loginsync.LoginSyncStore
+import com.maxrave.data.loginsync.SignInSyncRepositoryImpl
+import com.maxrave.domain.repository.SignInSyncRepository
 import com.maxrave.domain.repository.LibrarySyncPhoneRepository
 import com.maxrave.domain.repository.LibrarySyncRepository
 import com.maxrave.domain.repository.LoginSyncSenderRepository
@@ -48,9 +50,10 @@ actual fun loadLoginSyncModule() {
         module {
             // The iPhone sends sign-ins to the Desktop and drives library sync rounds, as Android does.
             single { LoginSyncStore(get(), get(), get()) }
+            single<SignInSyncRepository> { SignInSyncRepositoryImpl(get()) }
             single<LoginSyncSenderRepository> { LoginSyncSenderRepositoryImpl(get(), LoginSyncClient()) }
             single { SyncedSettings(get(), get()) }
-            single { SyncEngine(get(), get(), SyncApplier(get(), get()), get()) }
+            single { SyncEngine(get(), get(), SyncApplier(get(), get(), get()), get()) }
             single<LibrarySyncPhoneRepository> {
                 LibrarySyncPhoneRepositoryImpl(get(), get(), get(), get(), get(), get(), PairedSyncClient())
             }

@@ -53,8 +53,6 @@ internal class CommonRepositoryImpl(
     override suspend fun getAiModels(): Result<List<String>> = aiClient.listModels()
 
     @OptIn(ExperimentalTime::class)
-    override suspend fun getAiModels(): Result<List<String>> = aiClient.listModels()
-
     override fun init(
         cookiePath: String,
         dataStoreManager: DataStoreManager,

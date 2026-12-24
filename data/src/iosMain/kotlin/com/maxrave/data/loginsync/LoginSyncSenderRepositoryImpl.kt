@@ -28,7 +28,7 @@ internal class LoginSyncSenderRepositoryImpl(
     // One connect() at a time: the next one starts only once a cancelled one has unwound.
     private val connecting = Mutex()
 
-    override suspend fun signedInServices(): List<LoginSyncService> = store.signedIn()
+    override suspend fun availableServices(): List<LoginSyncService> = store.available()
 
     override fun isInvite(qrText: String): Boolean = LoginSyncInvite.parse(qrText) != null
 

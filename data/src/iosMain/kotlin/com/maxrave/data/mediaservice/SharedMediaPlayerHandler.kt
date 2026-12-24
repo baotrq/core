@@ -52,6 +52,7 @@ import com.maxrave.domain.mediaservice.handler.NowPlayingTrackState
 import com.maxrave.domain.mediaservice.handler.PlayerEvent
 import com.maxrave.domain.mediaservice.handler.PlaylistType
 import com.maxrave.domain.mediaservice.handler.QueueData
+import com.maxrave.domain.mediaservice.handler.LaunchRestoreGate
 import com.maxrave.domain.mediaservice.handler.RadioQueueTrim
 import com.maxrave.domain.mediaservice.handler.RepeatState
 import com.maxrave.domain.mediaservice.handler.SimpleMediaState
@@ -89,6 +90,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -577,7 +579,9 @@ class SharedMediaPlayerHandler(
                 }
             val playbackJob =
                 launch {
-                    format.collectLatest { formatTemp ->
+                    // Once per playback session (cpn): the row changes again when AutoMix metadata lands,
+                    // and that must not report the play to YouTube twice or reset the watch-time list.
+                    format.distinctUntilChangedBy { it?.cpn }.collectLatest { formatTemp ->
                         if (dataStoreManager.sendBackToGoogle.first() == TRUE) {
                             if (formatTemp != null) {
                                 println("format in viewModel: $formatTemp")
@@ -1158,12 +1162,12 @@ class SharedMediaPlayerHandler(
 
             PlayerEvent.Next -> {
                 resetCrossfade()
-                player.seekToNext()
+                player.skipByUser(forward = true)
             }
 
             PlayerEvent.Previous -> {
                 resetCrossfade()
-                player.seekToPrevious()
+                player.skipByUser(forward = false)
             }
 
             PlayerEvent.SkipToPrevious -> {
@@ -1179,7 +1183,9 @@ class SharedMediaPlayerHandler(
 
             is PlayerEvent.UpdateProgress -> {
                 resetPositionSmoothing()
-                player.seekTo((player.duration * playerEvent.newProgress / 100).toLong())
+                // A percentage of an unknown duration is not a position.
+                val duration = player.duration
+                if (duration > 0L) player.seekTo((duration * playerEvent.newProgress / 100).toLong())
                 if (player.isPlaying) {
                     nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
                 }
@@ -2606,7 +2612,11 @@ class SharedMediaPlayerHandler(
     }
 
     override fun mayBeRestoreQueue() {
-        coroutineScope.launch { restoreSavedQueue(playWhenReady = false) }
+        coroutineScope.launch {
+            // Fork: playback sync may first write another phone's newer queue where this reads.
+            LaunchRestoreGate.await()
+            restoreSavedQueue(playWhenReady = false)
+        }
     }
 
     override suspend fun restoreQueueAndPlay(): Boolean = restoreSavedQueue(playWhenReady = true)

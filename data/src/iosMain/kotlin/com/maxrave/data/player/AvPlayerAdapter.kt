@@ -1072,6 +1072,24 @@ class AvPlayerAdapter internal constructor(
     override fun seekForward() = seekTo(if (duration > 0) (currentPosition + 10_000).coerceAtMost(duration) else currentPosition + 10_000)
     override fun seekToNext() = mutate { next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK) }
     override fun seekToPrevious() { if (currentPosition > 3_000) seekTo(0) else seekToPreviousMediaItem() }
+    override fun skipByUser(forward: Boolean) = mutate {
+        if (playWhenReady) {
+            if (forward) seekToNext() else seekToPrevious()
+            return@mutate
+        }
+        // Paused: the target is picked as seekToNext/seekToPrevious would, then played.
+        val target =
+            when {
+                forward -> nextIndexOrNull() ?: return@mutate
+                currentPosition > 3_000 && currentMediaItem?.let { LiveStreamRegistry.isLive(it.mediaId) } != true -> null
+                else ->
+                    order.getOrNull(order.indexOf(index) - 1)
+                        ?: if (repeatMode == PlayerConstants.REPEAT_MODE_ALL) order.lastOrNull() else null
+            }
+        // After the selection, so the track being left never sounds first.
+        if (target == null) seekTo(0) else select(target, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK)
+        play()
+    }
     override fun seekToPreviousMediaItem() = mutate {
         val target = order.getOrNull(order.indexOf(index) - 1)
             ?: if (repeatMode == PlayerConstants.REPEAT_MODE_ALL) order.lastOrNull() else null

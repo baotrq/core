@@ -156,7 +156,7 @@ internal class LyricsSourceSearch(
         val records = service.searchLrclibLyrics(q_track = search.title, q_artist = search.artist).body<List<LrclibObject>>()
         val ranked =
             search.rank(records) { record ->
-                SongLabel(record.trackName ?: record.name, record.artistName.orEmpty().splitArtists(), record.duration.toDouble())
+                SongLabel(record.trackName ?: record.name, record.artistName.orEmpty().splitArtists(), record.duration?.toDouble())
             }
         return ranked
             .mapNotNull { record ->
@@ -164,7 +164,7 @@ internal class LyricsSourceSearch(
                     FoundLyrics(
                         title = record.trackName ?: record.name,
                         artist = record.artistName.orEmpty(),
-                        durationSeconds = record.duration.toInt(),
+                        durationSeconds = record.duration?.toInt(),
                         lyrics = lyrics.copy(id = record.id.toString()),
                     )
                 }

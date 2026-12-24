@@ -20,7 +20,7 @@ class LyricsSourceOrderTest {
     @Test
     fun theOldMainProviderStaysOnTop() {
         val default = LyricsSourceOrder.read(null, "simpmusic", spotifyOn = false)
-        assertEquals(listOf(SIMPMUSIC, SPOTIFY, LRCLIB, BETTER_LYRICS, LRC_RED, KUGOU, NETEASE, YOUTUBE), default.map { it.source })
+        assertEquals(listOf(SIMPMUSIC, LRC_RED, SPOTIFY, LRCLIB, BETTER_LYRICS, KUGOU, NETEASE, YOUTUBE), default.map { it.source })
         assertFalse(default.enabled(YOUTUBE))
         assertFalse(default.enabled(SPOTIFY))
 
