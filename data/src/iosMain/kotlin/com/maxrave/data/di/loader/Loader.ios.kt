@@ -1,5 +1,8 @@
 package com.maxrave.data.di.loader
 
+import com.maxrave.domain.data.model.librarysync.PendingSettings
+import com.maxrave.domain.data.model.librarysync.LibrarySyncState
+import com.maxrave.domain.repository.LibrarySyncRepository
 import com.maxrave.common.Config
 import com.maxrave.data.mediaservice.ios.IosAvPlayerAdapter
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
@@ -61,4 +64,25 @@ private class NoopDownloadHandler : DownloadHandler {
 }
 
 actual fun loadLoginSyncModule() {
+    // Library sync is LAN pairing with a computer, not built for iOS yet. Settings and the log-in page share a
+    // view model that asks for it, so iOS gets one that is never paired and does nothing.
+    loadKoinModules(
+        module {
+            single<LibrarySyncRepository> { UnpairedLibrarySync }
+        },
+    )
+}
+
+private object UnpairedLibrarySync : LibrarySyncRepository {
+    override val state: StateFlow<LibrarySyncState> = MutableStateFlow(LibrarySyncState()).asStateFlow()
+
+    override val pendingSettings: StateFlow<PendingSettings?> = MutableStateFlow<PendingSettings?>(null).asStateFlow()
+
+    override suspend fun syncNow() {}
+
+    override suspend fun unpairAll() {}
+
+    override suspend fun applyPendingSettings() {}
+
+    override suspend fun dismissPendingSettings() {}
 }

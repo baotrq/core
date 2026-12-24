@@ -9,6 +9,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.StreamRepository
+import com.maxrave.kotlinytmusicscraper.extractor.durationMsOfUrl
 import com.maxrave.kotlinytmusicscraper.extractor.withoutUrls
 import com.maxrave.logger.Logger
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -38,6 +39,7 @@ import platform.AVFoundation.error
 import platform.AVFoundation.currentTime
 import platform.AVFoundation.defaultRate
 import platform.AVFoundation.duration
+import platform.AVFoundation.forwardPlaybackEndTime
 import platform.AVFoundation.loadedTimeRanges
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
@@ -105,9 +107,26 @@ class IosAvPlayerAdapter internal constructor(
         val item: AVPlayerItem,
         val delegate: AudioResourceLoaderDelegate?,
         val isLive: Boolean,
+        /**
+         * The stream's real length, from its URL. AVPlayer cannot be asked: YouTube's audio file is a fragmented
+         * MP4 whose header already states the full length, and AVFoundation adds the fragments on top of it,
+         * so it reports every song as twice as long and plays silence through the second half.
+         */
+        val durationMs: Long?,
     ) {
         val observers = mutableListOf<Any>()
         var readyHandled = false
+
+        // How far the file's download had got at the last poll (see the watchdog).
+        var downloadSeen = 0
+
+        // The end of this track has been acted on. Two things can report it (AVPlayer's notification and the
+        // position check in poll()); acting on both would skip a song.
+        var endHandled = false
+
+        // Where the track starts. Applied once the item is ready: a seek on an item still loading can stall it
+        // before it has even read its header (seen on the paused launch restore).
+        var startMs = 0L
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -182,6 +201,7 @@ class IosAvPlayerAdapter internal constructor(
                     if (internalState == InternalState.ENDED) {
                         seekPlayerTo(0L)
                         cachedPosition = 0L
+                        loaded?.endHandled = false
                     }
                     session.activate()
                     applyRate()
@@ -253,9 +273,13 @@ class IosAvPlayerAdapter internal constructor(
         if (isCurrentTrackLive()) return
         cachedPosition = positionMs
         scope.launch {
+            val track = loaded
             if (loadJob?.isActive == true) {
                 // Still resolving the URL: the new item starts from here.
                 pendingSeekMs = positionMs
+            } else if (track != null && !track.readyHandled) {
+                // Attached but not loaded yet: it starts from here once ready.
+                track.startMs = positionMs
             } else {
                 seekPlayerTo(positionMs)
             }
@@ -341,14 +365,15 @@ class IosAvPlayerAdapter internal constructor(
 
     // ========== Media items ==========
 
+    // The queue changes at once here, as in addMediaItem: the handler calls clear, set, a run of appends and
+    // then seekTo(index) back to back on this same main thread, so a queue change left for later would land
+    // after the appends and cut the queue back to one track (the launch restore then loaded nothing).
     override fun setMediaItem(mediaItem: GenericMediaItem) {
-        scope.launch {
-            loadJob?.cancel()
-            dropPrepared()
-            queue.setSingle(mediaItem)
-            notifyTimelineChanged()
-            loadAndPlay(0, 0, internalPlayWhenReady)
-        }
+        loadJob?.cancel()
+        dropPrepared()
+        queue.setSingle(mediaItem)
+        notifyTimelineChanged()
+        scope.launch { loadAndPlay(0, 0, internalPlayWhenReady) }
     }
 
     override fun addMediaItem(mediaItem: GenericMediaItem) {
@@ -427,11 +452,13 @@ class IosAvPlayerAdapter internal constructor(
     }
 
     override fun clearMediaItems() {
-        scope.launch {
-            queue.clear()
-            notifyTimelineChanged()
-            clearCurrent()
-        }
+        // The queue at once (see setMediaItem); the player itself on the next main-thread turn, still ahead
+        // of any load queued after this call.
+        loadJob?.cancel()
+        dropPrepared()
+        queue.clear()
+        notifyTimelineChanged()
+        scope.launch { clearCurrent() }
     }
 
     override fun replaceMediaItem(
@@ -584,8 +611,11 @@ class IosAvPlayerAdapter internal constructor(
     }
 
     private fun seekPlayerTo(positionMs: Long) {
+        // Never past the real end: AVPlayer would accept it (it believes the track is twice as long).
+        val target = loaded?.durationMs?.let { positionMs.coerceAtMost(it) } ?: positionMs
+        Logger.i(TAG, "Seek to ${target}ms")
         val zero = CMTimeMake(0, 1)
-        avPlayer.seekToTime(CMTimeMakeWithSeconds(positionMs / 1000.0, 1000), toleranceBefore = zero, toleranceAfter = zero) { }
+        avPlayer.seekToTime(CMTimeMakeWithSeconds(target / 1000.0, 1000), toleranceBefore = zero, toleranceAfter = zero) { }
     }
 
     private fun notifyListeners(block: MediaPlayerListener.() -> Unit) {
@@ -654,24 +684,31 @@ class IosAvPlayerAdapter internal constructor(
     ): LoadedTrack {
         val asset: AVURLAsset
         var delegate: AudioResourceLoaderDelegate? = null
+        val durationMs = if (resolved.isLive) null else durationMsOfUrl(resolved.url)
         if (resolved.isLive) {
             asset = AVURLAsset.URLAssetWithURL(NSURL.URLWithString(resolved.url)!!, null)
         } else {
-            val source = AudioStreamSource(videoId, resolved.url, refreshUrl = { resolver.fresh(videoId) })
+            val source = AudioStreamSource(videoId, resolved.url, refreshUrl = { resolver.fresh(videoId) }, scope = loaderScope)
             delegate = AudioResourceLoaderDelegate(source, loaderScope)
             trackCounter++
             asset = AVURLAsset.URLAssetWithURL(NSURL.URLWithString("$AUDIO_SCHEME://$videoId/$trackCounter.m4a")!!, null)
             asset.resourceLoader.setDelegate(delegate, queue = loaderQueue)
         }
         val item = AVPlayerItem.playerItemWithAsset(asset)
-        return LoadedTrack(videoId, item, delegate, resolved.isLive)
+        if (durationMs != null) {
+            // Ends the item at its real end instead of at AVPlayer's doubled one.
+            item.forwardPlaybackEndTime = CMTimeMakeWithSeconds(durationMs / 1000.0, 1000)
+        } else if (!resolved.isLive) {
+            Logger.w(TAG, "$videoId: its URL does not state a length, using AVPlayer's")
+        }
+        return LoadedTrack(videoId, item, delegate, resolved.isLive, durationMs)
     }
 
     private fun observe(track: LoadedTrack) {
         val center = NSNotificationCenter.defaultCenter
         track.observers +=
             center.addObserverForName(AVPlayerItemDidPlayToEndTimeNotification, track.item, NSOperationQueue.mainQueue) { _ ->
-                scope.launch { if (loaded === track) onTrackEnded() }
+                scope.launch { onTrackEnded(track) }
             }
         track.observers +=
             center.addObserverForName(AVPlayerItemFailedToPlayToEndTimeNotification, track.item, NSOperationQueue.mainQueue) { _ ->
@@ -741,6 +778,7 @@ class IosAvPlayerAdapter internal constructor(
                         Logger.d(TAG, "Using the prepared item for $videoId")
                     } else {
                         dropPrepared()
+                        Logger.i(TAG, "Resolving $videoId")
                         var resolved = withContext(Dispatchers.Default) { resolver.resolve(mediaItem) }
                         if (resolved == null) {
                             Logger.w(TAG, "First resolve failed for $videoId, invalidating and retrying")
@@ -752,6 +790,7 @@ class IosAvPlayerAdapter internal constructor(
                             transitionToState(InternalState.ERROR)
                             return@launch
                         }
+                        Logger.i(TAG, "Resolved $videoId")
                         track = buildTrack(videoId, resolved)
                     }
 
@@ -763,7 +802,7 @@ class IosAvPlayerAdapter internal constructor(
                     val start = if (pendingSeekMs >= 0) pendingSeekMs else startPositionMs
                     pendingSeekMs = -1L
                     if (start > 0) {
-                        track.item.seekToTime(CMTimeMakeWithSeconds(start / 1000.0, 1000), completionHandler = null)
+                        track.startMs = start
                         cachedPosition = start
                     }
                     markProgress()
@@ -777,7 +816,9 @@ class IosAvPlayerAdapter internal constructor(
             }
     }
 
-    private fun onTrackEnded() {
+    private fun onTrackEnded(track: LoadedTrack) {
+        if (loaded !== track || track.endHandled) return
+        track.endHandled = true
         if (internalState == InternalState.ENDED) return
         transitionToState(InternalState.ENDED)
         when (queue.repeatMode) {
@@ -881,16 +922,36 @@ class IosAvPlayerAdapter internal constructor(
         }
         if (item.status == AVPlayerItemStatusReadyToPlay && !track.readyHandled) {
             track.readyHandled = true
+            Logger.i(TAG, "${track.videoId} ready")
+            if (track.startMs > 0) {
+                seekPlayerTo(track.startMs)
+                cachedPosition = track.startMs
+                markProgress()
+            }
             transitionToState(InternalState.READY)
         }
 
         val seconds = CMTimeGetSeconds(avPlayer.currentTime())
         if (seconds.isFinite() && seconds >= 0 && internalState != InternalState.PREPARING) cachedPosition = (seconds * 1000).toLong()
-        val durationSeconds = CMTimeGetSeconds(item.duration)
-        if (!track.isLive && durationSeconds.isFinite() && durationSeconds > 0) cachedDuration = (durationSeconds * 1000).toLong()
+        val knownDurationMs = track.durationMs
+        if (knownDurationMs != null) {
+            cachedDuration = knownDurationMs
+        } else {
+            val durationSeconds = CMTimeGetSeconds(item.duration)
+            if (!track.isLive && durationSeconds.isFinite() && durationSeconds > 0) cachedDuration = (durationSeconds * 1000).toLong()
+        }
         (item.loadedTimeRanges.lastOrNull() as? NSValue)?.let { value ->
             val end = CMTimeGetSeconds(CMTimeRangeGetEnd(value.CMTimeRangeValue))
             if (end.isFinite() && end >= 0) cachedBufferedPosition = (end * 1000).toLong()
+        }
+        if (knownDurationMs != null) {
+            cachedPosition = cachedPosition.coerceAtMost(knownDurationMs)
+            cachedBufferedPosition = cachedBufferedPosition.coerceAtMost(knownDurationMs)
+            // AVPlayer normally reports the end itself (forwardPlaybackEndTime); this covers it not doing so.
+            if (internalState == InternalState.PLAYING && cachedPosition >= knownDurationMs) {
+                onTrackEnded(track)
+                return
+            }
         }
 
         if (internalState == InternalState.PLAYING) {
@@ -899,6 +960,16 @@ class IosAvPlayerAdapter internal constructor(
             if (stalled != cachedIsLoading) {
                 cachedIsLoading = stalled
                 notifyListeners { onIsLoadingChanged(stalled) }
+            }
+        }
+
+        // A file still downloading is loading, not stuck: on a slow connection a song can need longer than the
+        // watchdog allows before it is ready, and reloading it then only starts the download over.
+        if (!track.readyHandled) {
+            val downloaded = track.delegate?.downloadProgress ?: 0
+            if (downloaded != track.downloadSeen) {
+                track.downloadSeen = downloaded
+                markProgress()
             }
         }
 

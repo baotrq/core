@@ -20,14 +20,25 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import platform.AVFoundation.AVAssetResourceLoader
 import platform.AVFoundation.AVAssetResourceLoaderDelegateProtocol
 import platform.AVFoundation.AVAssetResourceLoadingRequest
 import platform.Foundation.NSData
 import platform.Foundation.NSError
 import platform.Foundation.NSLock
+import platform.Foundation.NSURLErrorCancelled
+import platform.Foundation.NSURLErrorDomain
 import platform.Foundation.create
 import platform.darwin.NSObject
 
@@ -61,78 +72,258 @@ internal class HttpStatusException(
     val status: Int,
 ) : Exception("HTTP $status")
 
+/** The piece the whole-file download works in: small enough that the first one lands in a fraction of a second. */
+internal const val CACHE_CHUNK_BYTES = 262_144L
+
+/** A file larger than this (about an hour of audio) is not kept in memory: it is fetched on demand instead. */
+internal const val MAX_CACHED_FILE_BYTES = 64L * 1024 * 1024
+
+/** How many pieces are downloaded at once. */
+private const val DOWNLOAD_WORKERS = 4
+
 /**
- * The bytes of one audio file, fetched on demand in [RANGE_CHUNK_BYTES] ranges with the retry rules of
- * [LoaderRetry]. [refreshUrl] resolves a new URL after a 403/410; the new URL is used only when it names the
- * same file (see [LoaderRetry.onForbidden]), because the player already holds bytes of this one.
+ * The bytes of one audio file.
+ *
+ * The WHOLE file is downloaded as soon as the first byte is asked for, [DOWNLOAD_WORKERS] pieces at a time,
+ * and every read is answered from memory. This is what makes a song start quickly: YouTube's audio is a
+ * fragmented MP4, and before AVPlayer plays one it reads the header of every fragment, one request after
+ * another (about 25 for a four-minute song). Answered from the network each of those was a round trip, 5 to
+ * 14 s in all on a phone; answered from memory they cost nothing. AVPlayer fetched the whole file within
+ * seconds of starting anyway, so this downloads nothing extra. A song is 3 to 5 MB.
+ *
+ * Failures follow [LoaderRetry]. [refreshUrl] resolves a new URL after a 403/410; it is used only when it names
+ * the same file (see [LoaderRetry.onForbidden]), because bytes of this one are already held.
  */
 internal class AudioStreamSource(
     val videoId: String,
     initialUrl: String,
     private val refreshUrl: suspend () -> String?,
+    private val scope: CoroutineScope,
     private val http: HttpClient = IosAudioHttp.client,
 ) {
     private val retry = LoaderRetry(initialUrl)
+    private val retryLock = Mutex()
     private var totalLength: Long? = contentLengthOfUrl(initialUrl)
+
+    // The whole-file download. Everything below is guarded by [lock], except the bytes themselves: a piece is
+    // written by the one worker that claimed it and read only after it is marked DONE.
+    private val lock = Mutex()
+    private val downloads = SupervisorJob(scope.coroutineContext[Job])
+    private var buffer: ByteArray? = null
+    private var pieces = IntArray(0)
+    private var activeWorkers = 0
+    private var failure: Throwable? = null
+    private var wanted = 0
+    private var closed = false
+
+    /** Goes up each time a piece lands or the download fails: what waiting readers (and the watchdog) watch. */
+    private val progress = MutableStateFlow(0)
+    val downloadProgress: Int get() = progress.value
 
     /** The file's size in bytes: from the URL's `clen`, or else from the first range's Content-Range. */
     suspend fun totalLength(): Long {
         totalLength?.let { return it }
         var total = -1L
-        fetchRange(0L..0L, onTotal = { total = it }) { }
+        fetchRange(currentUrl(), 0L..0L, onTotal = { total = it }) { _, _ -> }
         if (total <= 0) throw IllegalStateException("No content length")
         totalLength = total
         return total
     }
 
-    /** Hands the bytes `[start, endExclusive)` to [sink] as they arrive, riding out failures per [LoaderRetry]. */
+    /** Hands the bytes `[start, endExclusive)` to [sink] in order, riding out failures per [LoaderRetry]. */
     suspend fun read(
         start: Long,
         endExclusive: Long,
         sink: (ByteArray) -> Unit,
     ) {
         val total = totalLength()
+        if (total > MAX_CACHED_FILE_BYTES) return readDirect(start, endExclusive, total, sink)
+        val limit = minOf(endExclusive, total)
         var position = start
+        while (position in 0 until limit) {
+            val piece = (position / CACHE_CHUNK_BYTES).toInt()
+            val bytes = awaitPiece(piece, total)
+            val pieceEnd = minOf((piece + 1) * CACHE_CHUNK_BYTES, limit)
+            sink(bytes.copyOfRange(position.toInt(), pieceEnd.toInt()))
+            position = pieceEnd
+            // A request "to the end of the file" is usually cancelled after its first bytes: let that land.
+            yield()
+        }
+    }
+
+    /** Stops the download and lets go of the bytes: the asset is no longer wanted. */
+    fun close() {
+        downloads.cancel()
+        scope.launch {
+            lock.withLock {
+                closed = true
+                buffer = null
+            }
+        }
+    }
+
+    /** The file's bytes once [piece] is in them; starts or re-aims the download as needed. */
+    private suspend fun awaitPiece(
+        piece: Int,
+        total: Long,
+    ): ByteArray {
+        var first = true
         while (true) {
-            val range = nextRange(position, endExclusive, total) ?: return
-            try {
-                fetchRange(range, onTotal = {}) { bytes ->
-                    sink(bytes)
-                    position += bytes.size
+            val seen = progress.value
+            lock.withLock {
+                if (closed) throw CancellationException("Source closed")
+                val bytes = buffer ?: ByteArray(total.toInt()).also {
+                    buffer = it
+                    pieces = IntArray(((total + CACHE_CHUNK_BYTES - 1) / CACHE_CHUNK_BYTES).toInt())
                 }
-                retry.onSuccess()
+                if (pieces[piece] == PIECE_DONE) return bytes
+                // A failure from before this read began belongs to an earlier attempt: this read starts a new one.
+                if (!first) failure?.let { throw it }
+                wanted = piece
+                if (activeWorkers == 0) {
+                    failure = null
+                    repeat(DOWNLOAD_WORKERS) {
+                        activeWorkers++
+                        scope.launch(downloads + Dispatchers.Default) { work(bytes, total) }
+                    }
+                }
+            }
+            first = false
+            progress.first { it != seen }
+        }
+    }
+
+    private suspend fun work(
+        bytes: ByteArray,
+        total: Long,
+    ) {
+        try {
+            while (true) {
+                val piece = lock.withLock { if (failure != null) null else claimNext() } ?: return
+                try {
+                    fetchPiece(piece, total, bytes)
+                } catch (e: Throwable) {
+                    withContext(NonCancellable) {
+                        lock.withLock {
+                            pieces[piece] = PIECE_MISSING
+                            if (e !is CancellationException) failure = e
+                        }
+                    }
+                    if (e is CancellationException) throw e
+                    progress.update { it + 1 }
+                    return
+                }
+                lock.withLock { pieces[piece] = PIECE_DONE }
+                progress.update { it + 1 }
+            }
+        } finally {
+            withContext(NonCancellable) { lock.withLock { activeWorkers-- } }
+        }
+    }
+
+    /** The next piece to fetch: the first missing one from where a reader is waiting, else the first missing one. */
+    private fun claimNext(): Int? {
+        val from = wanted.coerceIn(0, pieces.size)
+        val next =
+            (from until pieces.size).firstOrNull { pieces[it] == PIECE_MISSING }
+                ?: (0 until from).firstOrNull { pieces[it] == PIECE_MISSING }
+                ?: return null
+        pieces[next] = PIECE_LOADING
+        return next
+    }
+
+    private suspend fun fetchPiece(
+        piece: Int,
+        total: Long,
+        into: ByteArray,
+    ) {
+        val first = piece * CACHE_CHUNK_BYTES
+        val last = minOf(first + CACHE_CHUNK_BYTES, total) - 1
+        while (true) {
+            val url = currentUrl()
+            try {
+                var position = first.toInt()
+                fetchRange(url, first..last, onTotal = {}) { chunk, length ->
+                    chunk.copyInto(into, position, 0, length)
+                    position += length
+                }
+                retryLock.withLock { retry.onSuccess() }
+                return
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                val forbidden = (e as? HttpStatusException)?.status?.let { it == 403 || it == 410 } == true
-                val action =
-                    if (forbidden) {
-                        Logger.w(TAG, "$videoId: ${(e as HttpStatusException).status}, resolving a fresh URL")
-                        retry.onForbidden(refreshUrl())
-                    } else if (e is HttpStatusException) {
-                        RetryAction.Fail
-                    } else {
-                        Logger.w(TAG, "$videoId: connection error (${e.message.withoutUrls()}), retrying")
-                        retry.onNetworkError()
-                    }
-                when (action) {
+                when (val action = onFailure(e, url, first)) {
                     is RetryAction.Retry -> if (action.delayMs > 0) delay(action.delayMs)
-                    RetryAction.Fail -> {
-                        Logger.e(TAG, "$videoId: giving up at byte $position (${e.message.withoutUrls()})")
-                        throw e
-                    }
+                    RetryAction.Fail -> throw e
                 }
             }
         }
     }
 
-    private suspend fun fetchRange(
-        range: LongRange,
-        onTotal: (Long) -> Unit,
+    /** The old way, for a file too large to hold: [RANGE_CHUNK_BYTES] ranges fetched as they are asked for. */
+    private suspend fun readDirect(
+        start: Long,
+        endExclusive: Long,
+        total: Long,
         sink: (ByteArray) -> Unit,
     ) {
+        var position = start
+        while (true) {
+            val range = nextRange(position, endExclusive, total) ?: return
+            val url = currentUrl()
+            try {
+                fetchRange(url, range, onTotal = {}) { chunk, length ->
+                    sink(chunk.copyOf(length))
+                    position += length
+                }
+                retryLock.withLock { retry.onSuccess() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                when (val action = onFailure(e, url, position)) {
+                    is RetryAction.Retry -> if (action.delayMs > 0) delay(action.delayMs)
+                    RetryAction.Fail -> throw e
+                }
+            }
+        }
+    }
+
+    private suspend fun currentUrl(): String = retryLock.withLock { retry.url }
+
+    /**
+     * What a failed fetch of [usedUrl] does next. Several pieces fail together when the URL expires or the
+     * connection drops, so only the first of them acts: the others find the URL already changed and just retry.
+     */
+    private suspend fun onFailure(
+        e: Throwable,
+        usedUrl: String,
+        position: Long,
+    ): RetryAction =
+        retryLock.withLock {
+            if (retry.url != usedUrl) return@withLock RetryAction.Retry(retry.url, 0)
+            val status = (e as? HttpStatusException)?.status
+            val action =
+                if (status == 403 || status == 410) {
+                    Logger.w(TAG, "$videoId: $status, resolving a fresh URL")
+                    retry.onForbidden(refreshUrl())
+                } else if (status != null) {
+                    RetryAction.Fail
+                } else {
+                    Logger.w(TAG, "$videoId: connection error (${e.message.withoutUrls()}), retrying")
+                    retry.onNetworkError()
+                }
+            if (action == RetryAction.Fail) Logger.e(TAG, "$videoId: giving up at byte $position (${e.message.withoutUrls()})")
+            action
+        }
+
+    private suspend fun fetchRange(
+        url: String,
+        range: LongRange,
+        onTotal: (Long) -> Unit,
+        sink: (chunk: ByteArray, length: Int) -> Unit,
+    ) {
         http
-            .prepareGet(retry.url) {
+            .prepareGet(url) {
                 userAgent(CDN_USER_AGENT)
                 header(HttpHeaders.Range, "bytes=${range.first}-${range.last}")
             }.execute { response ->
@@ -148,11 +339,17 @@ internal class AudioStreamSource(
                     if (n < 0) break
                     if (n == 0) continue
                     val take = minOf(n.toLong(), wanted - received).toInt()
-                    sink(buffer.copyOf(take))
+                    sink(buffer, take)
                     received += take
                 }
                 if (received < wanted) throw IllegalStateException("Short read")
             }
+    }
+
+    private companion object {
+        const val PIECE_MISSING = 0
+        const val PIECE_LOADING = 1
+        const val PIECE_DONE = 2
     }
 }
 
@@ -168,6 +365,9 @@ internal class AudioResourceLoaderDelegate(
     AVAssetResourceLoaderDelegateProtocol {
     private val lock = NSLock()
     private val jobs = mutableMapOf<AVAssetResourceLoadingRequest, Job>()
+
+    /** Goes up as the file downloads: the player's stall watchdog reads it as "still loading, not stuck". */
+    val downloadProgress: Int get() = source.downloadProgress
 
     @ObjCSignatureOverride
     override fun resourceLoader(
@@ -185,6 +385,7 @@ internal class AudioResourceLoaderDelegate(
                         it.byteRangeAccessSupported = true
                     }
                     request.dataRequest?.let { data ->
+                        Logger.i(TAG, "${source.videoId}: bytes ${data.requestedOffset}+${if (data.requestsAllDataToEndOfResource) "end" else data.requestedLength.toString()} of $total")
                         val end = requestEnd(data.requestedOffset, data.requestedLength, data.requestsAllDataToEndOfResource, total)
                         source.read(data.currentOffset, end) { bytes -> data.respondWithData(bytes.toNSData()) }
                     }
@@ -192,6 +393,7 @@ internal class AudioResourceLoaderDelegate(
                 } catch (e: CancellationException) {
                     // AVPlayer cancelled it: nothing to report.
                 } catch (e: Throwable) {
+                    Logger.w(TAG, "${source.videoId}: request failed (${e.message.withoutUrls()})")
                     request.finishLoadingWithError(NSError.errorWithDomain("SimpMusicLoader", 1L, null))
                 } finally {
                     lock.lock()
@@ -216,13 +418,23 @@ internal class AudioResourceLoaderDelegate(
         job?.cancel()
     }
 
-    /** Stops every request in flight: the asset is no longer wanted. */
+    /**
+     * Stops every request in flight: the asset is no longer wanted. Each one is also FINISHED, with an error:
+     * a request we drop without finishing stays open on AVFoundation's side, and the next asset's requests
+     * then waited behind it until it timed out (about two minutes before a restored track would load).
+     */
     fun cancelAll() {
         lock.lock()
-        val all = jobs.values.toList()
+        val all = jobs.toList()
         jobs.clear()
         lock.unlock()
-        all.forEach { it.cancel() }
+        all.forEach { (request, job) ->
+            job.cancel()
+            if (!request.isFinished() && !request.isCancelled()) {
+                request.finishLoadingWithError(NSError.errorWithDomain(NSURLErrorDomain, NSURLErrorCancelled, null))
+            }
+        }
+        source.close()
     }
 }
 

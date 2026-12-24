@@ -8,6 +8,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.math.roundToLong
 
 /** The AAC (MP4) audio itags AVPlayer can play; Opus/WebM cannot be played there. */
 internal val AAC_ITAGS = listOf(140, 141)
@@ -82,6 +83,15 @@ internal fun rebuildUrl(
 
 /** The `clen` (content length in bytes) query value, or null. */
 fun contentLengthOfUrl(url: String): Long? = queryEntries(url).firstOrNull { it.first == "clen" }?.second?.toLongOrNull()
+
+/** The `dur` (the stream's length, written in seconds) query value in milliseconds, or null. */
+fun durationMsOfUrl(url: String): Long? =
+    queryEntries(url)
+        .firstOrNull { it.first == "dur" }
+        ?.second
+        ?.toDoubleOrNull()
+        ?.takeIf { it.isFinite() && it > 0 }
+        ?.let { (it * 1000).roundToLong() }
 
 private fun queryEntries(url: String): List<Pair<String, String>> {
     val q = url.indexOf('?')

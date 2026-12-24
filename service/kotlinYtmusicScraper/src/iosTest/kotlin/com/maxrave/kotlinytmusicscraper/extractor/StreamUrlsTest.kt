@@ -79,6 +79,15 @@ class StreamUrlsTest {
     }
 
     @Test
+    fun readsTheStreamLengthFromTheUrl() {
+        assertEquals(257_342L, durationMsOfUrl("https://h/v?itag=140&dur=257.342&clen=4168063"))
+        assertEquals(60_000L, durationMsOfUrl("https://h/v?dur=60"))
+        assertNull(durationMsOfUrl("https://h/v?x=1"))
+        assertNull(durationMsOfUrl("https://h/v?dur=0.000"))
+        assertNull(durationMsOfUrl("https://h/v?dur=abc"))
+    }
+
+    @Test
     fun resolvedClientGoesFirstAndCutOffGoesLast() {
         val order = listOf("VISIONOS", "WEB_REMIX", "ANDROID", "VR")
         assertEquals(listOf("ANDROID", "VISIONOS", "WEB_REMIX", "VR"), reorderClients(order, "ANDROID", ClientEvent.RESOLVED))
