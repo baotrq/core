@@ -6,13 +6,18 @@ enum class LyricsSource(
     /** Whether it can time single words, for at least part of its songs. */
     val hasWordTimes: Boolean,
 ) {
+    // Fork: asked first. It gathers Apple Music's, Musixmatch's and other timings behind one request.
+    YOULYPLUS("youlyplus", true),
     SIMPMUSIC("simpmusic", true),
 
-    // Fork: second in the default order, ahead of upstream's: Apple Music's own word timing, filed by ISRC.
+    // Fork: ahead of upstream's: Apple Music's own word timing, filed by ISRC.
     LRC_RED("lrc_red", true),
     SPOTIFY("spotify", false),
     LRCLIB("lrclib", true),
     BETTER_LYRICS("better_lyrics", true),
+
+    /** Fork: lyrics its users time and vote on. It asks for a credit wherever they are shown ([com.maxrave.domain.data.model.metadata.LyricsCredit]). */
+    UNISON("unison", true),
     KUGOU("kugou", true),
     NETEASE("netease", true),
     YOUTUBE("youtube", false),
@@ -33,8 +38,8 @@ object LyricsSourceOrder {
      * The list in [stored]. Someone who never changed it gets the [mainProvider] they had picked on top and
      * the rest below it. YouTube's captions are often machine-made, so they stay off unless picked.
      *
-     * A source [stored] does not know (added by a later version) goes to the bottom, and an unknown name is
-     * dropped. Spotify has a switch of its own in the Spotify section, so [spotifyOn] decides its row.
+     * A source [stored] does not know (added by a later version) goes to the bottom, except [LyricsSource.YOULYPLUS],
+     * which goes on top, and an unknown name is dropped. Spotify has a switch of its own in the Spotify section, so [spotifyOn] decides its row.
      */
     fun read(
         stored: String?,
@@ -55,9 +60,11 @@ object LyricsSourceOrder {
         val added =
             LyricsSource.entries
                 .filter { source -> known.none { it.source == source } }
-                .sortedByDescending { untouched && it == main }
+                // SimpMusic is the main provider of everyone who never picked one, so it does not count as a choice.
+                .sortedByDescending { untouched && it == main && it != LyricsSource.SIMPMUSIC }
                 .map { LyricsSourceSetting(it, enabled = it != LyricsSource.YOUTUBE || (untouched && it == main)) }
-        return (known + added).map { if (it.source == LyricsSource.SPOTIFY) it.copy(enabled = spotifyOn) else it }
+        val (first, last) = if (untouched) emptyList<LyricsSourceSetting>() to added else added.partition { it.source == LyricsSource.YOULYPLUS }
+        return (first + known + last).map { if (it.source == LyricsSource.SPOTIFY) it.copy(enabled = spotifyOn) else it }
     }
 
     fun write(sources: List<LyricsSourceSetting>): String = sources.joinToString(",") { "${it.source.id}:${if (it.enabled) 1 else 0}" }

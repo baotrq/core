@@ -272,6 +272,42 @@ class SimpMusicLyrics {
             header(HttpHeaders.UserAgent, "SimpMusicLyrics/1.0")
         }
 
+    /**
+     * LyricsPlus, the service behind the YouLy+ browser extension: one request asks Apple Music, Musixmatch and
+     * others for [title] and answers with the best timed lyrics any of them has. QQ Music, which it can ask too, is
+     * left out: outside Chinese songs what it sends is a Chinese translation.
+     */
+    suspend fun getYouLyPlusLyrics(
+        server: String,
+        title: String,
+        artist: String,
+        durationSeconds: Int?,
+    ) = httpClient.get("$server/v2/lyrics/get") {
+        header(HttpHeaders.UserAgent, "SimpMusicLyrics/1.0")
+        parameter("title", title)
+        parameter("artist", artist)
+        durationSeconds?.takeIf { it > 0 }?.let { parameter("duration", it) }
+        parameter("source", "apple,lyricsplus,musixmatch-word,musixmatch,spotify")
+    }
+
+    /** Unison by YouTube video, its fastest and surest lookup. */
+    suspend fun getUnisonLyrics(videoId: String) =
+        httpClient.get("https://unison.betterlyrics.org/lyrics") {
+            header(HttpHeaders.UserAgent, "SimpMusicLyrics/1.0")
+            parameter("v", videoId)
+        }
+
+    suspend fun getUnisonLyrics(
+        title: String,
+        artist: String,
+        durationSeconds: Int?,
+    ) = httpClient.get("https://unison.betterlyrics.org/lyrics") {
+        header(HttpHeaders.UserAgent, "SimpMusicLyrics/1.0")
+        parameter("song", title)
+        parameter("artist", artist)
+        durationSeconds?.takeIf { it > 0 }?.let { parameter("duration", it) }
+    }
+
     // This host answers the same song search over HTTPS; KuGou's better known ones serve another
     // host's certificate.
     suspend fun searchKuGouSongs(query: String) =

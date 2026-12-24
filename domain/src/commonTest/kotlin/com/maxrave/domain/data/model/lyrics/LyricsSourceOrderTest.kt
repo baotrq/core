@@ -7,6 +7,8 @@ import com.maxrave.domain.data.model.lyrics.LyricsSource.LRC_RED
 import com.maxrave.domain.data.model.lyrics.LyricsSource.NETEASE
 import com.maxrave.domain.data.model.lyrics.LyricsSource.SIMPMUSIC
 import com.maxrave.domain.data.model.lyrics.LyricsSource.SPOTIFY
+import com.maxrave.domain.data.model.lyrics.LyricsSource.UNISON
+import com.maxrave.domain.data.model.lyrics.LyricsSource.YOULYPLUS
 import com.maxrave.domain.data.model.lyrics.LyricsSource.YOUTUBE
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -20,7 +22,7 @@ class LyricsSourceOrderTest {
     @Test
     fun theOldMainProviderStaysOnTop() {
         val default = LyricsSourceOrder.read(null, "simpmusic", spotifyOn = false)
-        assertEquals(listOf(SIMPMUSIC, LRC_RED, SPOTIFY, LRCLIB, BETTER_LYRICS, KUGOU, NETEASE, YOUTUBE), default.map { it.source })
+        assertEquals(listOf(YOULYPLUS, SIMPMUSIC, LRC_RED, SPOTIFY, LRCLIB, BETTER_LYRICS, UNISON, KUGOU, NETEASE, YOUTUBE), default.map { it.source })
         assertFalse(default.enabled(YOUTUBE))
         assertFalse(default.enabled(SPOTIFY))
 
@@ -33,16 +35,16 @@ class LyricsSourceOrderTest {
     @Test
     fun aSavedListComesBackAsItWas() {
         val saved =
-            listOf(KUGOU, LRCLIB, YOUTUBE, SIMPMUSIC, BETTER_LYRICS, SPOTIFY, LRC_RED, NETEASE)
+            listOf(KUGOU, LRCLIB, YOUTUBE, SIMPMUSIC, UNISON, BETTER_LYRICS, SPOTIFY, YOULYPLUS, LRC_RED, NETEASE)
                 .map { LyricsSourceSetting(it, enabled = it != LRCLIB) }
         assertEquals(saved, LyricsSourceOrder.read(LyricsSourceOrder.write(saved), "lrclib", spotifyOn = true))
         assertEquals("youtube", LyricsSourceOrder.mainProvider(saved))
     }
 
     @Test
-    fun unknownNamesGoAndMissingSourcesJoinAtTheBottom() {
+    fun unknownNamesGoAndMissingSourcesJoinAtTheBottomExceptYouLyPlus() {
         val list = LyricsSourceOrder.read("gone:1,lrclib:0,lrclib:1,simpmusic:1", "simpmusic", spotifyOn = false)
-        assertEquals(listOf(LRCLIB, SIMPMUSIC), list.take(2).map { it.source })
+        assertEquals(listOf(YOULYPLUS, LRCLIB, SIMPMUSIC), list.take(3).map { it.source })
         assertFalse(list.enabled(LRCLIB))
         assertEquals(LyricsSource.entries.size, list.size)
         assertTrue(list.enabled(KUGOU))

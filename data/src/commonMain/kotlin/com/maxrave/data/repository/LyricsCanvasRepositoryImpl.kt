@@ -607,9 +607,10 @@ internal class LyricsCanvasRepositoryImpl(
         title: String,
         artist: String,
         duration: Int?,
+        videoId: String?,
     ): Flow<Resource<Lyrics>> =
         flow {
-            searchByName(source, LyricsSearch(title, artist, duration, exact = true))
+            searchByName(source, LyricsSearch(title, artist, duration, exact = true, videoId = videoId))
                 .onSuccess { found ->
                     val lyrics = found.firstOrNull()?.lyrics?.toLyrics()
                     if (lyrics != null) emit(Resource.Success<Lyrics>(lyrics)) else emit(Resource.Error<Lyrics>("Not found"))
@@ -623,6 +624,8 @@ internal class LyricsCanvasRepositoryImpl(
         search: LyricsSearch,
     ): Result<List<FoundLyrics>> =
         when (source) {
+            LyricsSource.YOULYPLUS -> simpMusicLyrics.findYouLyPlusLyrics(search)
+            LyricsSource.UNISON -> simpMusicLyrics.findUnisonLyrics(search)
             LyricsSource.LRC_RED -> simpMusicLyrics.findLrcRedLyrics(search)
             LyricsSource.KUGOU -> simpMusicLyrics.findKuGouLyrics(search)
             LyricsSource.NETEASE -> simpMusicLyrics.findNetEaseLyrics(search)
@@ -688,8 +691,10 @@ internal class LyricsCanvasRepositoryImpl(
                             ),
                         )
 
-                    LyricsSource.LRCLIB, LyricsSource.LRC_RED, LyricsSource.KUGOU, LyricsSource.NETEASE ->
-                        searchByName(source, LyricsSearch(title, artist, duration, exact = false))
+                    LyricsSource.LRCLIB, LyricsSource.LRC_RED, LyricsSource.KUGOU, LyricsSource.NETEASE,
+                    LyricsSource.YOULYPLUS, LyricsSource.UNISON,
+                    ->
+                        searchByName(source, LyricsSearch(title, artist, duration, exact = false, videoId = videoId))
                             .getOrThrow()
                             .map { LyricsCandidate(source, it.title, it.artist, it.durationSeconds, it.lyrics.toLyrics()) }
                 }

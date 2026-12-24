@@ -134,6 +134,7 @@ internal fun org.simpmusic.lyrics.domain.Lyrics.toLyrics(): Lyrics {
             lines = lines,
             syncType = this.lyrics!!.syncType,
             id = this.id ?: lyricsContentId(lines),
+            credit = this.credit,
         )
     } else {
         return Lyrics(

@@ -109,12 +109,17 @@ interface LyricsCanvasRepository {
         track: String,
         duration: Int?,
     ): Flow<Resource<Lyrics>>
-    /** The song's own lyrics at lrc.red, KuGou or NetEase; the other sources have functions of their own. */
+
+    /**
+     * The song's own lyrics at YouLyPlus, Unison, lrc.red, KuGou or NetEase; the other sources have functions of
+     * their own. [videoId] is for Unison, which files lyrics by YouTube video.
+     */
     fun getLyricsFrom(
         source: LyricsSource,
         title: String,
         artist: String,
         duration: Int?,
+        videoId: String? = null,
     ): Flow<Resource<Lyrics>>
 
     /**

@@ -72,6 +72,7 @@ private val VERSION_WORDS =
         "mix",
         "edit",
         "live",
+        "concert",
         "acoustic",
         "unplugged",
         "instrumental",

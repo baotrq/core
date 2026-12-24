@@ -258,6 +258,10 @@ class SimpMusicLyricsClient {
 
     suspend fun findLrcRedLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.lrcRed(search) }
 
+    suspend fun findYouLyPlusLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.youLyPlus(search) }
+
+    suspend fun findUnisonLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.unison(search) }
+
     suspend fun findKuGouLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.kuGou(search) }
 
     suspend fun findNetEaseLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.netEase(search) }

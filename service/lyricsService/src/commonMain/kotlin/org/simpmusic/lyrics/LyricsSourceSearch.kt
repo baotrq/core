@@ -13,6 +13,10 @@ import org.simpmusic.lyrics.models.response.LrcRedSearchResponse
 import org.simpmusic.lyrics.models.response.LrclibObject
 import org.simpmusic.lyrics.models.response.NetEaseLyricsResponse
 import org.simpmusic.lyrics.models.response.NetEaseSearchResponse
+import org.simpmusic.lyrics.models.response.UnisonResponse
+import org.simpmusic.lyrics.models.response.YouLyPlusResponse
+import org.simpmusic.lyrics.parser.artistForLyricsSearch
+import org.simpmusic.lyrics.parser.forLyricsSearch
 import org.simpmusic.lyrics.parser.parseKuGouFile
 import org.simpmusic.lyrics.parser.parseLrclibLyrics
 import org.simpmusic.lyrics.parser.parseNetEaseLines
@@ -37,6 +41,8 @@ data class LyricsSearch(
     val artist: String,
     val durationSeconds: Int?,
     val exact: Boolean,
+    /** For a source that files lyrics by YouTube video. */
+    val videoId: String? = null,
 )
 
 /** A copy of some song's lyrics, with the song as its source names it. */
@@ -74,6 +80,70 @@ internal class LyricsSourceSearch(
                 lyrics = lyrics.copy(id = result.id),
             )
         }
+    }
+
+    /**
+     * YouLyPlus picks the song and the best timed lyrics itself, so there is one answer to check. Its servers are
+     * run by volunteers: the one that answered last is asked first, and the next only when it cannot be reached.
+     */
+    suspend fun youLyPlus(search: LyricsSearch): List<FoundLyrics> {
+        // Its search takes a title at its word: "(Official Music Video)" finds nothing.
+        val title = search.title.forLyricsSearch()
+        val artist = search.artist.artistForLyricsSearch()
+        var failure: Exception? = null
+        for (server in listOf(youLyPlusServer) + (YOULYPLUS_SERVERS - youLyPlusServer)) {
+            val body =
+                try {
+                    val response = service.getYouLyPlusLyrics(server, title, artist, search.durationSeconds)
+                    val text = response.bodyAsText()
+                    // A server that is down answers with its host's own error page, in 404 too.
+                    if (!text.trimStart().startsWith("{") || response.status.value !in setOf(200, 404)) {
+                        throw IllegalStateException("$server answered ${response.status.value}")
+                    }
+                    text
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    failure = error
+                    continue
+                }
+            youLyPlusServer = server
+            val answer = json.decodeFromString<YouLyPlusResponse>(body)
+            val lyrics = answer.toLyrics() ?: return emptyList()
+            val song = answer.metadata
+            val seconds =
+                answer.processingTime
+                    ?.song
+                    ?.duration
+            val found =
+                FoundLyrics(
+                    title = song?.title.orEmpty(),
+                    artist = song?.artist.orEmpty(),
+                    durationSeconds = seconds?.toInt(),
+                    lyrics = lyrics,
+                )
+            return search.rank(listOf(found)) { SongLabel(it.title, it.artist.splitArtists(), seconds) }
+        }
+        throw failure ?: IllegalStateException("No YouLyPlus server answered")
+    }
+
+    /** By this very video first; a match by name has to pass the same rule as everywhere else. */
+    suspend fun unison(search: LyricsSearch): List<FoundLyrics> {
+        val byVideo = search.videoId?.let { service.getUnisonLyrics(it).textOrNull()?.unisonLyrics() }
+        if (byVideo != null) return listOf(byVideo)
+        val byName =
+            service
+                .getUnisonLyrics(search.title.forLyricsSearch(), search.artist.artistForLyricsSearch(), search.durationSeconds)
+                .textOrNull()
+                ?.unisonLyrics() ?: return emptyList()
+        // It says nothing about the length of what it found; it already held it to within 2 seconds of ours.
+        return search.rank(listOf(byName)) { SongLabel(it.title, it.artist.splitArtists(), null) }
+    }
+
+    private fun String.unisonLyrics(): FoundLyrics? {
+        val copy = json.decodeFromString<UnisonResponse>(this).data ?: return null
+        val lyrics = copy.toLyrics()?.takeUnless { it.lyrics?.lines.isNullOrEmpty() } ?: return null
+        return FoundLyrics(title = copy.song.orEmpty(), artist = copy.artist.orEmpty(), durationSeconds = null, lyrics = lyrics)
     }
 
     @OptIn(ExperimentalEncodingApi::class)
@@ -225,6 +295,12 @@ internal class LyricsSourceSearch(
         }
 
     private companion object {
+        val YOULYPLUS_SERVERS =
+            listOf("https://lyricsplus.binimum.org", "https://lyricsplus.prjktla.my.id", "https://lyricsplus.prjktla.workers.dev")
+
+        /** The server that answered last, for the rest of this run. */
+        var youLyPlusServer = YOULYPLUS_SERVERS.first()
+
         const val DURATION_TOLERANCE_SECONDS = 3.0
 
         /** Songs whose lyrics are fetched from one source in one search. */

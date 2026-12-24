@@ -1,5 +1,6 @@
 package org.simpmusic.lyrics.domain
 
+import com.maxrave.domain.data.model.metadata.LyricsCredit
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -9,6 +10,7 @@ data class Lyrics(
     val lyrics: LyricsX? = null,
     /** The provider's id for these lyrics, when it has one (LRCLIB's record id). */
     val id: String? = null,
+    val credit: LyricsCredit? = null,
 ) {
     @Serializable
     data class LyricsX(
