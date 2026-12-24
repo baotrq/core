@@ -65,11 +65,13 @@ import com.maxrave.domain.mediaservice.handler.ToastType
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.AnalyticsRepository
+import com.maxrave.domain.repository.DiscordRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.MusicVideoType
+import com.maxrave.domain.utils.REPLAY_MIX_PLAYLIST_ID
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.isEndlessQueueId
@@ -78,7 +80,6 @@ import com.maxrave.domain.utils.toListName
 import com.maxrave.domain.utils.toSongEntity
 import com.maxrave.domain.utils.toTrack
 import com.maxrave.logger.Logger
-import com.my.kizzy.DiscordRPC
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,6 +145,7 @@ class JvmMediaPlayerHandlerImpl(
     private val streamRepository: StreamRepository,
     private val localPlaylistRepository: LocalPlaylistRepository,
     private val analyticsRepository: AnalyticsRepository,
+    private val discordRepository: DiscordRepository,
     private val coroutineScope: CoroutineScope,
 ) : MediaPlayerHandler,
     MediaPlayerListener {
@@ -242,7 +244,7 @@ class JvmMediaPlayerHandlerImpl(
     override val player: MediaPlayerInterface = getKoin().get()
 
     @Volatile
-    private var discordRPC: DiscordRPC? = null
+    private var discordRPC: RichPresenceClient? = null
 
     /**
      * Built here rather than injected: it needs nothing this handler does not already hold, and
@@ -660,14 +662,14 @@ class JvmMediaPlayerHandlerImpl(
                 }
             val discordRPCEnabledJob =
                 launch {
-                    // Run Rich Presence only when enabled AND logged in (non-blank token); a blank-token
-                    // DiscordRPC loops reconnect forever (issue #2157). Combining both flows also tears
-                    // the RPC down as soon as the token is cleared on logout.
+                    // Run Rich Presence only when enabled AND logged in; a client built with a blank
+                    // token loops reconnect forever (issue #2157). Combining both flows also tears
+                    // the RPC down as soon as the user logs out.
                     combine(
                         dataStoreManager.richPresenceEnabled,
-                        dataStoreManager.discordToken,
-                    ) { enabled, token ->
-                        enabled == TRUE && token.isNotBlank()
+                        discordRepository.loggedIn,
+                    ) { enabled, loggedIn ->
+                        enabled == TRUE && loggedIn
                     }.distinctUntilChanged()
                         .collectLatest { shouldRun ->
                             if (shouldRun) {
@@ -675,7 +677,7 @@ class JvmMediaPlayerHandlerImpl(
                                 // on→off→on race must not skip (re)creating whichever of
                                 // discordRPC/rpcSenderJob dropped out (#Fix 6).
                                 if (discordRPC == null) {
-                                    discordRPC = DiscordRPC(dataStoreManager.discordToken.first())
+                                    discordRPC = createRichPresenceClient(discordRepository)
                                 }
                                 if (rpcSenderJob?.isActive != true) {
                                     // One sender for the whole RPC lifetime: collectLatest cancels an
@@ -907,6 +909,10 @@ class JvmMediaPlayerHandlerImpl(
             }
     }
 
+    /** The queue id the watch-time reports carry: none for the local Replay Mix, a made-up id. */
+    private val reportedPlaylistId: String?
+        get() = queueData.value.data.playlistId?.takeUnless { it == REPLAY_MIX_PLAYLIST_ID }
+
     private fun initPlayback(
         playback: String?,
         atr: String?,
@@ -918,7 +924,7 @@ class JvmMediaPlayerHandlerImpl(
             if (playback != null && atr != null && watchTime != null && cpn != null) {
                 watchTimeList = arrayListOf()
                 streamRepository
-                    .initPlayback(playback, atr, watchTime, cpn, queueData.value.data.playlistId)
+                    .initPlayback(playback, atr, watchTime, cpn, reportedPlaylistId)
                     .collect {
                         if (it.first == 204) {
                             Logger.d("Check initPlayback", "Success")
@@ -953,7 +959,7 @@ class JvmMediaPlayerHandlerImpl(
                                                     watchTimeUrl,
                                                     watchTimeList,
                                                     cpn,
-                                                    queueData.value.data.playlistId,
+                                                    reportedPlaylistId,
                                                 ).collect { response ->
                                                     if (response == 204) {
                                                         Logger.d("Check updateWatchTime", "Success")
@@ -967,7 +973,7 @@ class JvmMediaPlayerHandlerImpl(
                                                 .updateWatchTimeFull(
                                                     watchTimeUrl,
                                                     cpn,
-                                                    queueData.value.data.playlistId,
+                                                    reportedPlaylistId,
                                                 ).collect { response ->
                                                     if (response == 204) {
                                                         Logger.d("Check updateWatchTimeFull", "Success")
@@ -1808,7 +1814,9 @@ class JvmMediaPlayerHandlerImpl(
                         }
                 }
             }
-        } else if (runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
+        } else if (playlistId == REPLAY_MIX_PLAYLIST_ID || runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
+            // Replay Mix is a radio: once its list runs out it goes on with the radio of its last
+            // track, whether or not Endless queue is on.
             Logger.w(TAG, "loadMore: Endless Queue")
             val lastTrack =
                 queueData.value.data.listTracks
@@ -2489,6 +2497,31 @@ class JvmMediaPlayerHandlerImpl(
 
     override fun getProgress(): Long = player.currentPosition
 
+    /**
+     * The queue in the playlist's own order, for saving. With shuffle on, listTracks follows the
+     * shuffled order (reorderShuffledQueue), and saving it that way froze one shuffle: the next launch
+     * restored the queue with shuffle off (shuffle is only remembered with Save playback state on) and
+     * played that shuffle again, in the same order every day (#2814). Kept as it is whenever a track
+     * is not the one the player holds at its unshuffled position: right after shuffle is toggled or a
+     * row is moved, listTracks and the player's order are briefly out of step.
+     */
+    private fun inPlaylistOrder(tracks: List<Track>): List<Track> {
+        if (!player.shuffleModeEnabled || tracks.size != player.mediaItemCount) return tracks
+        val original = arrayOfNulls<Track>(tracks.size)
+        try {
+            tracks.forEachIndexed { shuffled, track ->
+                val index = player.getUnshuffledIndex(shuffled)
+                if (index !in original.indices || original[index] != null) return tracks
+                if (player.getMediaItemAt(index)?.mediaId != track.videoId) return tracks
+                original[index] = track
+            }
+        } catch (e: IndexOutOfBoundsException) {
+            // Desktop reads the player's lists from another thread; one changing mid-read is "out of step" too.
+            return tracks
+        }
+        return original.filterNotNull()
+    }
+
     override fun mayBeSaveRecentSong(runBlocking: Boolean) {
         val unit =
             suspend {
@@ -2512,7 +2545,7 @@ class JvmMediaPlayerHandlerImpl(
                     )
                     val temp: ArrayList<Track> = ArrayList()
                     temp.clear()
-                    temp.addAll(_queueData.value.data.listTracks)
+                    temp.addAll(inPlaylistOrder(_queueData.value.data.listTracks))
                     Logger.i("Check recover queue", "Saved ${temp.size} tracks for the next launch")
                     songRepository.recoverQueue(temp)
                 }

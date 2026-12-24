@@ -30,7 +30,9 @@ kotlin {
     // See: https://kotlinlang.org/docs/multiplatform-discover-project.html#targets
     android {
         namespace = "com.maxrave.data"
-        compileSdk = 37
+        compileSdk {
+            version = release(37) { minorApiLevel = 2 }
+        }
         minSdk = 26
     }
 
@@ -77,6 +79,9 @@ kotlin {
                 implementation(projects.spotify)
                 implementation(projects.kotlinYtmusicScraper)
                 implementation(projects.kizzy)
+                // Rich Presence over OAuth, used instead of kizzy when the build carries a Discord
+                // application id (only Full builds do).
+                implementation(projects.discord)
                 implementation(projects.listenTogether)
 
                 // Last.fm (gated: real scrobbler for full builds, no-op stub for FOSS builds)

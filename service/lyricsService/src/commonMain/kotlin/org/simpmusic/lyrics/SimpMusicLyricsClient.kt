@@ -12,6 +12,7 @@ import org.simpmusic.lyrics.am.parseAMHlsVariants
 import org.simpmusic.lyrics.am.pickAMRendition
 import org.simpmusic.lyrics.am.AMArtistResource
 import org.simpmusic.lyrics.am.AMSearchResponse
+import org.simpmusic.lyrics.models.request.DeleteBody
 import org.simpmusic.lyrics.models.request.LyricsBody
 import org.simpmusic.lyrics.models.request.TranslatedLyricsBody
 import org.simpmusic.lyrics.models.response.BaseResponse
@@ -126,6 +127,26 @@ class SimpMusicLyricsClient {
             lyricsService.voteTranslatedLyrics(translatedLyricsId, upvote, hmacTimestamp).bodyOrThrow<TranslatedLyricsResponse>()
         }
 
+    /** Deletes lyrics [id] contributed under [contributorEmail]; the server answers 403 when they are someone else's. */
+    suspend fun deleteLyrics(
+        id: String,
+        contributorEmail: String,
+    ): Result<LyricsResponse> =
+        runCatching {
+            val hmacTimestamp = hmacService.getMacTimestampPair(HmacUri.BASE_HMAC_URI)
+            lyricsService.deleteLyrics(DeleteBody(id, contributorEmail), hmacTimestamp).bodyOrThrow<LyricsResponse>()
+        }
+
+    /** Deletes translation [id] contributed under [contributorEmail]; the server answers 403 when it is someone else's. */
+    suspend fun deleteTranslatedLyrics(
+        id: String,
+        contributorEmail: String,
+    ): Result<TranslatedLyricsResponse> =
+        runCatching {
+            val hmacTimestamp = hmacService.getMacTimestampPair(HmacUri.TRANSLATED_HMAC_URI)
+            lyricsService.deleteTranslatedLyrics(DeleteBody(id, contributorEmail), hmacTimestamp).bodyOrThrow<TranslatedLyricsResponse>()
+        }
+
     suspend fun searchLrclibLyrics(
         q_track: String,
         q_artist: String,
@@ -138,7 +159,7 @@ class SimpMusicLyricsClient {
                     q_artist = q_artist,
                 ).body<List<LrclibObject>>()
         val lrclibObject: LrclibObject? = bestLrclibMatch(rs, q_track, q_artist, duration)
-        lrclibObject?.let { parseLrclibLyrics(it) }
+        lrclibObject?.let { record -> parseLrclibLyrics(record)?.copy(id = record.id.toString()) }
     }
 
     /** KuGou's public lyric endpoints, line-synced. Null when no song of this title and length is there. */

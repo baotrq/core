@@ -6,7 +6,6 @@ enum class LoginSyncService(
 ) {
     YOUTUBE("YouTube Music"),
     SPOTIFY("Spotify"),
-    DISCORD("Discord"),
     LASTFM("Last.fm"),
     AI_SETTINGS("AI settings"),
     APP_SETTINGS("App settings"),
