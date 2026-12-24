@@ -71,6 +71,9 @@ interface AnalyticsRepository {
 
     suspend fun getTotalListeningTimeInSeconds(): Flow<Long>
 
+    /** When the first play still in the history happened, or null when there is none. */
+    suspend fun getFirstPlaybackTime(): LocalDateTime?
+
     suspend fun getPlaybackEventCountInRange(
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,

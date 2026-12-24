@@ -153,6 +153,8 @@ internal class AnalyticsRepositoryImpl(
             emit(analyticsDatasource.getTotalListeningTimeInSeconds())
         }.flowOn(Dispatchers.IO)
 
+    override suspend fun getFirstPlaybackTime(): LocalDateTime? = analyticsDatasource.getFirstPlaybackTime()
+
     override suspend fun getPlaybackEventCountInRange(
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,

@@ -4,14 +4,14 @@ package com.maxrave.domain.repository
 interface BrowserLoginRepository {
     suspend fun profiles(target: BrowserLoginTarget = BrowserLoginTarget.YOUTUBE): List<BrowserProfile>
 
-    /** Reads only the selected service; Spotify imports contain sp_dc alone. */
+    /** Reads only the selected service; Spotify imports contain sp_dc alone, Apple Music media-user-token alone. */
     suspend fun cookies(profile: BrowserProfile, target: BrowserLoginTarget): BrowserCookies
 
     /** Reads only YouTube cookies from the explicitly selected profile. */
     suspend fun youTubeCookies(profile: BrowserProfile): BrowserCookies = cookies(profile, BrowserLoginTarget.YOUTUBE)
 }
 
-enum class BrowserLoginTarget { YOUTUBE, SPOTIFY }
+enum class BrowserLoginTarget { YOUTUBE, SPOTIFY, APPLE_MUSIC }
 
 data class BrowserProfile(
     val id: String,

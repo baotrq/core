@@ -12,7 +12,7 @@ internal object GeckoCookieReader {
             val attributes = if ("originAttributes" in columns) "originAttributes" else "''"
             // Do not materialize plaintext values during discovery, even for the selected domain.
             val valueColumn = if (includeValues) "value" else "''"
-            val nameFilter = if (target == BrowserLoginTarget.SPOTIFY) " AND name = 'sp_dc'" else ""
+            val nameFilter = BrowserCookieRecord.nameFilter(target)
             val domain = BrowserCookieRecord.domain(target)
             val records = mutableListOf<BrowserCookieRecord>()
             database.prepare(

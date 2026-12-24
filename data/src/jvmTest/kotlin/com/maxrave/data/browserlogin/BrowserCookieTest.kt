@@ -282,6 +282,16 @@ class BrowserCookieTest {
     }
 
     @Test
+    fun appleMusicImportReadsOnlyItsOwnSessionCookie() {
+        val fixture = safariFixture(host = ".music.apple.com", name = "media-user-token")
+        val records = SafariCookieReader.parse(fixture, target = BrowserLoginTarget.APPLE_MUSIC)
+        assertEquals("media-user-token=synthetic", BrowserCookieRecord.toCookies(records, BrowserLoginTarget.APPLE_MUSIC, 10).cookie)
+        // Other Apple cookies belong to the listener's Apple account and are never read.
+        val account = safariFixture(host = ".apple.com", name = "myacinfo")
+        assertTrue(SafariCookieReader.parse(account, target = BrowserLoginTarget.APPLE_MUSIC).isEmpty())
+    }
+
+    @Test
     fun rejectsMalformedSafariLengthsAndOffsets() {
         assertFailsWith<BrowserLoginException> { SafariCookieReader.parse("cook".toByteArray()) }
         val broken = safariFixture()

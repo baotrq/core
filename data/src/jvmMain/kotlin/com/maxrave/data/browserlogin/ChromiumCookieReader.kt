@@ -102,7 +102,7 @@ internal object ChromiumCookieReader {
             val partition = if ("top_frame_site_key" in columns) " AND (top_frame_site_key = '' OR top_frame_site_key IS NULL)" else ""
             val value = if (includeValues) "value" else "''"
             val encrypted = if (includeValues) "encrypted_value" else "substr(encrypted_value, 1, 3)"
-            val nameFilter = if (target == BrowserLoginTarget.SPOTIFY) " AND name = 'sp_dc'" else ""
+            val nameFilter = BrowserCookieRecord.nameFilter(target)
             val domain = BrowserCookieRecord.domain(target)
             val records = mutableListOf<Row>()
             database.prepare(

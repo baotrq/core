@@ -4,6 +4,7 @@ import com.maxrave.domain.data.model.importdata.ImportLink
 import com.maxrave.domain.data.model.importdata.ImportService
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -66,5 +67,37 @@ class TrackMatcherTest {
         assertEquals("PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG", youtube?.id)
         assertNull(ImportLink.parse("https://music.youtube.com/watch?v=abc&list=RDAMVMabcdefghijk"))
         assertNull(ImportLink.parse("just some words"))
+    }
+
+    @Test
+    fun appleMusicLinksKeepTheirCountry() {
+        val id = "pl.f4d106fed2bd41149aaacabb233eb5eb"
+        val vn = ImportLink.parse("https://music.apple.com/vn/playlist/todays-hits/$id?l=vi")
+        assertEquals(ImportService.APPLE_MUSIC, vn?.service)
+        assertEquals("vn/$id", vn?.id)
+        // A name in another script arrives percent-encoded, and the name can be missing altogether.
+        assertEquals("jp/$id", ImportLink.parse("https://music.apple.com/jp/playlist/%E4%BB%8A%E6%97%A5/$id")?.id)
+        assertEquals("us/$id", ImportLink.parse("https://music.apple.com/playlist/$id")?.id)
+        // A listener's own shared playlist.
+        assertEquals("us/pl.u-8aAVZAjIJv0-P5", ImportLink.parse("https://music.apple.com/us/playlist/mix/pl.u-8aAVZAjIJv0-P5")?.id)
+        assertEquals("p.AbC-123", ImportLink.parse("https://music.apple.com/library/playlist/p.AbC-123")?.id)
+        assertNull(ImportLink.parse("https://music.apple.com/us/album/housewife/6822497773"))
+    }
+
+    @Test
+    fun onlyOtherServicesNeedAnImport() {
+        assertTrue(ImportLink.needsImport("https://music.apple.com/us/playlist/x/pl.606afcbb70264d2eb2b51d8dbcfa6a12"))
+        assertTrue(ImportLink.needsImport("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"))
+        assertFalse(ImportLink.needsImport("https://music.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"))
+        assertFalse(ImportLink.needsImport("apple music"))
+    }
+
+    @Test
+    fun appleArtistLineMatchesSeparateArtists() {
+        // Apple writes every artist in one string.
+        assertTrue(
+            score("STAY", listOf("The Kid LAROI & Justin Bieber"), 141, "Stay", listOf("The Kid LAROI", "Justin Bieber"), 142) >=
+                TrackMatcher.THRESHOLD,
+        )
     }
 }

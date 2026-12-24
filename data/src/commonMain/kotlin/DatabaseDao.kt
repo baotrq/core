@@ -1574,6 +1574,10 @@ interface DatabaseDao {
         endTimestamp: LocalDateTime,
     ): List<PlaybackSample>
 
+    /** When the first play still in the history happened, or null when there is none. */
+    @Query("SELECT MIN(timestamp) FROM playback_event")
+    suspend fun getFirstPlaybackTime(): LocalDateTime?
+
     /**
      * Every play on this device since [from], for the Smart downloads score. Plays synced from another
      * device are left out: downloads belong to each device, and what is played there must not decide

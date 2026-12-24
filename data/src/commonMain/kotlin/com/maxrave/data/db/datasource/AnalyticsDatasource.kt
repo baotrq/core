@@ -101,6 +101,8 @@ internal class AnalyticsDatasource(
         endTimestamp,
     )
 
+    suspend fun getFirstPlaybackTime() = databaseDao.getFirstPlaybackTime()
+
     suspend fun getPlaybackSamplesInRange(
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,

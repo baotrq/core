@@ -20,7 +20,12 @@ internal class BrowserCookieRecord(
 
     fun matchesRequestHost(target: BrowserLoginTarget): Boolean {
         val domain = host.removePrefix(".").lowercase()
-        val requestHost = if (target == BrowserLoginTarget.YOUTUBE) "music.youtube.com" else "open.spotify.com"
+        val requestHost =
+            when (target) {
+                BrowserLoginTarget.YOUTUBE -> "music.youtube.com"
+                BrowserLoginTarget.SPOTIFY -> "open.spotify.com"
+                BrowserLoginTarget.APPLE_MUSIC -> "music.apple.com"
+            }
         return if (host.startsWith('.')) {
             requestHost == domain || requestHost.endsWith(".$domain")
         } else {
@@ -33,7 +38,23 @@ internal class BrowserCookieRecord(
     companion object {
         private val AUTH_NAMES = setOf("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "SID", "__Secure-3PSID")
 
-        fun domain(target: BrowserLoginTarget): String = if (target == BrowserLoginTarget.YOUTUBE) "youtube.com" else "spotify.com"
+        fun domain(target: BrowserLoginTarget): String =
+            when (target) {
+                BrowserLoginTarget.YOUTUBE -> "youtube.com"
+                BrowserLoginTarget.SPOTIFY -> "spotify.com"
+                BrowserLoginTarget.APPLE_MUSIC -> "apple.com"
+            }
+
+        /** The one cookie a service needs, or null when it needs several. Only that one is ever read. */
+        fun onlyCookie(target: BrowserLoginTarget): String? =
+            when (target) {
+                BrowserLoginTarget.YOUTUBE -> null
+                BrowserLoginTarget.SPOTIFY -> "sp_dc"
+                BrowserLoginTarget.APPLE_MUSIC -> "media-user-token"
+            }
+
+        /** SQL that keeps the other cookies of a one-cookie service out of the result. */
+        fun nameFilter(target: BrowserLoginTarget): String = onlyCookie(target)?.let { " AND name = '$it'" }.orEmpty()
 
         fun isYouTubeHost(host: String): Boolean = isTargetHost(host, BrowserLoginTarget.YOUTUBE)
 
@@ -44,9 +65,9 @@ internal class BrowserCookieRecord(
         }
 
         fun isAuthenticationName(name: String, target: BrowserLoginTarget = BrowserLoginTarget.YOUTUBE): Boolean =
-            if (target == BrowserLoginTarget.SPOTIFY) name == "sp_dc" else name in AUTH_NAMES
+            onlyCookie(target)?.let { name == it } ?: (name in AUTH_NAMES)
 
-        fun isAllowedName(name: String, target: BrowserLoginTarget): Boolean = target != BrowserLoginTarget.SPOTIFY || name == "sp_dc"
+        fun isAllowedName(name: String, target: BrowserLoginTarget): Boolean = onlyCookie(target)?.let { name == it } ?: true
 
         fun toYouTubeCookies(
             records: List<BrowserCookieRecord>,

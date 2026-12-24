@@ -55,6 +55,8 @@ class SimpMusicLyrics {
             install(CurlLogger) {
                 logger = { Logger.d("SimpMusicLyrics", it) }
                 enabled = { Logger.debugEnabled }
+                // An Apple Music session is an account credential; it must not reach a log.
+                redactHeaders = setOf("Media-User-Token")
             }
             install(HttpSend) {
                 maxSendCount = 100
@@ -346,6 +348,36 @@ class SimpMusicLyrics {
         parameter("limit", limit)
         parameter("platform", "web")
         buildAMHeaders(token)
+    }
+
+    /**
+     * GET [path] (starting with `/v1/`) from the AM API. [userToken] is a signed-in listener's
+     * session, needed by everything under `/v1/me/`; catalog paths work without it.
+     */
+    suspend fun getAM(
+        path: String,
+        userToken: String? = null,
+    ): HttpResponse {
+        val response = requestAM(path, userToken, amTokenManager.getToken(httpClient))
+        // Expired bearer -> refresh the token once and retry on a fresh request.
+        if (response.status.value == 401) {
+            amTokenManager.clearToken()
+            return requestAM(path, userToken, amTokenManager.getToken(httpClient))
+        }
+        return response
+    }
+
+    private suspend fun requestAM(
+        path: String,
+        userToken: String?,
+        token: String,
+    ) = httpClient.get("https://amp-api.music.apple.com$path") {
+        buildAMHeaders(token)
+        if (userToken != null) {
+            header("Media-User-Token", userToken)
+            // One account's library must never be answered from another's cached copy.
+            header(HttpHeaders.CacheControl, "no-store")
+        }
     }
 
     /**

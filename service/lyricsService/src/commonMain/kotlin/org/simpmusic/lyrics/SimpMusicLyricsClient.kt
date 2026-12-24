@@ -7,6 +7,9 @@ import io.ktor.client.call.body
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import org.simpmusic.lyrics.am.AMAlbumResource
+import org.simpmusic.lyrics.am.AMApiException
+import org.simpmusic.lyrics.am.AMItem
+import org.simpmusic.lyrics.am.AMPage
 import org.simpmusic.lyrics.am.AMSongWithAlbum
 import org.simpmusic.lyrics.am.parseAMHlsVariants
 import org.simpmusic.lyrics.am.pickAMRendition
@@ -319,6 +322,26 @@ class SimpMusicLyricsClient {
                     album = album,
                 )
             }
+        }
+
+    /** A public playlist with its first tracks inline (`relationships.tracks`); null when there is none. */
+    suspend fun getAMPlaylist(
+        storefront: String,
+        id: String,
+    ): Result<AMItem?> = getAMPage("/v1/catalog/$storefront/playlists/$id?limit[tracks]=100").map { it.data.firstOrNull() }
+
+    /**
+     * One page of [path], which is a request path or the `next` of an earlier page. [userToken] is
+     * needed for a listener's own library. Fails with [AMApiException] on any error status.
+     */
+    suspend fun getAMPage(
+        path: String,
+        userToken: String? = null,
+    ): Result<AMPage> =
+        runCatching {
+            val response = lyricsService.getAM(path, userToken)
+            if (response.status.value !in 200..299) throw AMApiException(response.status.value)
+            response.body<AMPage>()
         }
 
     /**

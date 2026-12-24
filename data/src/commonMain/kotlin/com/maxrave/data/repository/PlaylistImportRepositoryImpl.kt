@@ -25,7 +25,6 @@ import com.maxrave.logger.Logger
 import com.maxrave.spotify.Spotify
 import com.maxrave.spotify.SpotifyApiException
 import com.maxrave.spotify.SpotifyPlaylistInfo
-import com.maxrave.spotify.SpotifyPlaylistTrack
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -37,7 +36,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -46,6 +47,10 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import org.simpmusic.lyrics.SimpMusicLyricsClient
+import org.simpmusic.lyrics.am.AMApiException
+import org.simpmusic.lyrics.am.AMItem
+import org.simpmusic.lyrics.am.toImageUrl
 import kotlin.time.Clock
 
 private const val TAG = "PlaylistImport"
@@ -55,14 +60,30 @@ private const val MATCH_CONCURRENCY = 4
 private const val SPOTIFY_PAGE = 100
 
 // Liked Songs can run to thousands; a cap keeps one import from running for half an hour.
-private const val MAX_SPOTIFY_TRACKS = 5000
+private const val MAX_IMPORT_TRACKS = 5000
 
 /** YouTube Music's Liked Music playlist, which goes to Favorites rather than becoming a playlist. */
 const val YOUTUBE_LIKED_MUSIC = "LM"
 private const val LIKED_SYNC_INTERVAL_MS = 15 * 60 * 1000L
 private const val SPOTIFY_LIKED_PLAYLIST_KEY = "spotify_liked_playlist_id"
 
-/** DataStore key holding what a Spotify import needs to be re-synced: [SpotifyImportRecord]. */
+/** The Apple Music web player's session, the `media-user-token` cookie. An account credential. */
+private const val APPLE_USER_TOKEN_KEY = "apple_music_user_token"
+private const val APPLE_ARTWORK_SIZE = 600
+
+// Apple flags its Favorite Songs playlist only on some responses, so its name in Apple's own
+// languages decides otherwise. The list is Mochy Music's (GPL-3.0, github.com/realidkroo/Mochy-Music).
+private val APPLE_FAVORITES_NAMES =
+    setOf(
+        "favorite songs", "favourite songs", "canciones favoritas", "titres favoris", "morceaux favoris",
+        "lieblingstitel", "músicas favoritas", "brani preferiti", "お気に入り", "お気に入りの曲", "즐겨찾는 노래",
+        "lagu favorit", "เพลงโปรด", "bài hát yêu thích", "喜爱的歌曲", "喜愛的歌曲", "любимые песни", "المفضلة",
+        "favori şarkılar", "ulubione utwory", "favoriete nummers", "favoritlåtar", "favorittsanger",
+        "suosikkikappaleet", "oblíbené skladby", "kedvenc dalok", "αγαπημένα τραγούδια", "שירים מועדפים",
+        "पसंदीदा गाने",
+    )
+
+/** DataStore key holding what a matched import needs to be re-synced: [ImportRecord]. Named for the first service it served. */
 private fun recordKey(localPlaylistId: Long) = "spotify_import_$localPlaylistId"
 
 /**
@@ -81,14 +102,33 @@ internal suspend fun DataStoreManager.moveSpotifyImportRecord(
 }
 
 /**
- * Where a local playlist came from on Spotify, and every Spotify track already handled for it
+ * Where a local playlist came from on Spotify or Apple Music, and every track already handled for it
  * (added or not found). Re-sync adds only tracks missing from [seen], so a song the user deleted
- * here does not come back.
+ * here does not come back. [service] defaults to Spotify because records written before Apple Music
+ * was added do not carry one.
  */
 @Serializable
-private data class SpotifyImportRecord(
+private data class ImportRecord(
     val source: String,
     val seen: List<String>,
+    val service: ImportService = ImportService.SPOTIFY,
+)
+
+/** A track of a service that cannot be played from here, as [TrackMatcher] needs it. */
+private data class ForeignTrack(
+    val id: String,
+    val name: String,
+    val artists: List<String>,
+    val durationMs: Long,
+)
+
+private data class ForeignPlaylist(
+    val title: String,
+    val imageUrl: String?,
+    val tracks: List<ForeignTrack>,
+    val total: Int?,
+    /** True when only the first part could be read (Spotify's embed page). */
+    val partial: Boolean = false,
 )
 
 internal class PlaylistImportRepositoryImpl(
@@ -98,6 +138,7 @@ internal class PlaylistImportRepositoryImpl(
     private val youTube: YouTube,
     private val playlistRepository: PlaylistRepository,
     private val localPlaylistRepository: LocalPlaylistRepository,
+    private val appleMusic: SimpMusicLyricsClient,
 ) : PlaylistImportRepository {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -113,6 +154,7 @@ internal class PlaylistImportRepositoryImpl(
             when (source.service) {
                 ImportService.YOUTUBE -> previewYouTube(source)
                 ImportService.SPOTIFY -> previewSpotify(source)
+                ImportService.APPLE_MUSIC -> previewApple(source)
             }
         }.onFailure { Logger.w(TAG, "preview ${source.service} failed: ${it.message}") }
 
@@ -173,7 +215,7 @@ internal class PlaylistImportRepositoryImpl(
             try {
                 when (source.service) {
                     ImportService.YOUTUBE -> importYouTube(source) { send(it) }
-                    ImportService.SPOTIFY -> importSpotify(source, existingPlaylistId = null) { send(it) }
+                    ImportService.SPOTIFY, ImportService.APPLE_MUSIC -> importMatched(source, existingPlaylistId = null) { send(it) }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -183,18 +225,14 @@ internal class PlaylistImportRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 
-    override suspend fun isSpotifyImport(localPlaylistId: Long): Boolean =
-        dataStoreManager.getString(recordKey(localPlaylistId)).first() != null
-
-    override suspend fun spotifySourceOf(localPlaylistId: Long): String? = readRecord(localPlaylistId)?.source
+    override suspend fun sourceOf(localPlaylistId: Long): ImportSource? = readRecord(localPlaylistId)?.let { ImportSource(it.service, it.source) }
 
     override fun resync(localPlaylistId: Long): Flow<PlaylistImportProgress> =
         channelFlow {
             send(PlaylistImportProgress.Reading)
             try {
-                val record = readRecord(localPlaylistId) ?: throw Exception("This playlist was not imported from Spotify")
-                val source = ImportSource(ImportService.SPOTIFY, record.source)
-                importSpotify(source, existingPlaylistId = localPlaylistId) { send(it) }
+                val source = sourceOf(localPlaylistId) ?: throw Exception("This playlist was not imported from another service")
+                importMatched(source, existingPlaylistId = localPlaylistId) { send(it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -216,7 +254,7 @@ internal class PlaylistImportRepositoryImpl(
                 val playlistId = spotifyLikedPlaylistId() ?: return@runCatching 0
                 spotifyLikedSyncedAt = nowMs
                 var added = 0
-                importSpotify(ImportSource(ImportService.SPOTIFY, ImportSource.LIKED_SONGS), existingPlaylistId = playlistId) { progress ->
+                importMatched(SPOTIFY_LIKED_SONGS, existingPlaylistId = playlistId) { progress ->
                     if (progress is PlaylistImportProgress.Done) added = progress.added
                 }
                 added
@@ -226,12 +264,12 @@ internal class PlaylistImportRepositoryImpl(
     /** The local playlist Liked Songs was imported into, if it still exists. */
     private suspend fun spotifyLikedPlaylistId(): Long? {
         val remembered = dataStoreManager.getString(SPOTIFY_LIKED_PLAYLIST_KEY).first()?.toLongOrNull()
-        if (remembered != null && localDataSource.getLocalPlaylist(remembered) != null && readRecord(remembered)?.source == ImportSource.LIKED_SONGS) {
+        if (remembered != null && localDataSource.getLocalPlaylist(remembered) != null && sourceOf(remembered) == SPOTIFY_LIKED_SONGS) {
             return remembered
         }
         // Imported by a build that did not remember it, or the remembered one was deleted.
         val found =
-            localDataSource.getAllLocalPlaylists(1000, 0).firstOrNull { readRecord(it.id)?.source == ImportSource.LIKED_SONGS }?.id
+            localDataSource.getAllLocalPlaylists(1000, 0).firstOrNull { sourceOf(it.id) == SPOTIFY_LIKED_SONGS }?.id
         found?.let { dataStoreManager.putString(SPOTIFY_LIKED_PLAYLIST_KEY, it.toString()) }
         return found
     }
@@ -308,14 +346,14 @@ internal class PlaylistImportRepositoryImpl(
         emit(PlaylistImportProgress.Done(localId, browse.title, tracks.size, emptyList()))
     }
 
-    // ── Spotify ─────────────────────────────────────────────────────────
+    // ── Spotify and Apple Music: tracks matched on YouTube Music ────────
 
-    private suspend fun importSpotify(
+    private suspend fun importMatched(
         source: ImportSource,
         existingPlaylistId: Long?,
         emit: suspend (PlaylistImportProgress) -> Unit,
     ) {
-        val read = readAllSpotifyTracks(source)
+        val read = if (source.service == ImportService.APPLE_MUSIC) readAllAppleTracks(source) else readAllSpotifyTracks(source)
         val record = existingPlaylistId?.let { readRecord(it) }
         val seen = record?.seen?.toSet().orEmpty()
         val todo = read.tracks.distinctBy { it.id }.filter { it.id !in seen }
@@ -330,7 +368,7 @@ internal class PlaylistImportRepositoryImpl(
             }
         localDataSource.insertSongs(found.map { it.toSongEntity() })
         if (source.isLikedSongs) {
-            // Spotify lists the newest like first; oldest first keeps that order in Favorites.
+            // Both services list the newest like first; oldest first keeps that order in Favorites.
             found.reversed().forEach { localDataSource.updateLiked(1, it.videoId) }
         }
 
@@ -348,14 +386,16 @@ internal class PlaylistImportRepositoryImpl(
                 existingPlaylistId
             }
 
-        if (source.isLikedSongs) dataStoreManager.putString(SPOTIFY_LIKED_PLAYLIST_KEY, playlistId.toString())
+        if (source.service == ImportService.SPOTIFY && source.isLikedSongs) {
+            dataStoreManager.putString(SPOTIFY_LIKED_PLAYLIST_KEY, playlistId.toString())
+        }
         val newSeen = (record?.seen.orEmpty() + todo.map { it.id }).distinct()
         dataStoreManager.putString(
             recordKey(playlistId),
-            json.encodeToString(SpotifyImportRecord.serializer(), SpotifyImportRecord(source.id, newSeen)),
+            json.encodeToString(ImportRecord.serializer(), ImportRecord(source.id, newSeen, source.service)),
         )
         importChanges.update { it + 1 }
-        Logger.i(TAG, "spotify ${source.id}: ${found.size} added, ${unmatched.size} not found, read ${read.tracks.size}/${read.total}")
+        Logger.i(TAG, "${source.service} ${source.id}: ${found.size} added, ${unmatched.size} not found, read ${read.tracks.size}/${read.total}")
         emit(
             PlaylistImportProgress.Done(
                 localPlaylistId = playlistId,
@@ -389,27 +429,18 @@ internal class PlaylistImportRepositoryImpl(
         localDataSource.updateLocalPlaylistTracks(current + toAdd, playlistId)
     }
 
-    private data class SpotifyRead(
-        val title: String,
-        val imageUrl: String?,
-        val tracks: List<SpotifyPlaylistTrack>,
-        val total: Int?,
-        /** True when the embed page was all that could be read. */
-        val partial: Boolean,
-    )
-
-    private suspend fun readAllSpotifyTracks(source: ImportSource): SpotifyRead {
+    private suspend fun readAllSpotifyTracks(source: ImportSource): ForeignPlaylist {
         if (source.isLikedSongs) {
             val (token, clientToken) = spotifyTokens(requireLogin = true)
-            val tracks = mutableListOf<SpotifyPlaylistTrack>()
+            val tracks = mutableListOf<ForeignTrack>()
             var total: Int? = null
-            while (tracks.size < MAX_SPOTIFY_TRACKS) {
+            while (tracks.size < MAX_IMPORT_TRACKS) {
                 val (page, count) = spotify.fetchLikedSongs(token, clientToken, tracks.size, SPOTIFY_PAGE).getOrThrow()
                 total = count
-                tracks += page
+                tracks += page.map { ForeignTrack(it.id, it.name, it.artists, it.durationMs) }
                 if (page.isEmpty() || tracks.size >= (count ?: 0)) break
             }
-            return SpotifyRead("Spotify Liked Songs", null, tracks, total, partial = false)
+            return ForeignPlaylist("Spotify Liked Songs", null, tracks, total)
         }
 
         val first = readSpotifyPage(source.id, 0, SPOTIFY_PAGE)
@@ -420,17 +451,19 @@ internal class PlaylistImportRepositoryImpl(
                 Logger.w(TAG, "GraphQL read failed, using the embed page: ${error.message}")
                 val embed = spotify.getEmbedPlaylist(source.id).getOrThrow()
                 val total = spotify.getPlaylistSongCount(source.id)
-                return SpotifyRead(embed.name, embed.imageUrl, embed.tracks, total, partial = true)
+                return ForeignPlaylist(embed.name, embed.imageUrl, embed.foreignTracks(), total, partial = true)
             }
-        val tracks = firstPage.tracks.toMutableList()
+        val tracks = firstPage.foreignTracks().toMutableList()
         val total = firstPage.total
-        while (total != null && tracks.size < total && tracks.size < MAX_SPOTIFY_TRACKS) {
+        while (total != null && tracks.size < total && tracks.size < MAX_IMPORT_TRACKS) {
             val page = readSpotifyPage(source.id, tracks.size, SPOTIFY_PAGE).getOrThrow()
             if (page.tracks.isEmpty()) break
-            tracks += page.tracks
+            tracks += page.foreignTracks()
         }
-        return SpotifyRead(firstPage.name, firstPage.imageUrl, tracks, total, partial = false)
+        return ForeignPlaylist(firstPage.name, firstPage.imageUrl, tracks, total)
     }
+
+    private fun SpotifyPlaylistInfo.foreignTracks() = tracks.map { ForeignTrack(it.id, it.name, it.artists, it.durationMs) }
 
     /** One GraphQL page, signed in when possible, otherwise with the anonymous web-player token. */
     private suspend fun readSpotifyPage(
@@ -444,9 +477,9 @@ internal class PlaylistImportRepositoryImpl(
         }
 
     private suspend fun matchAll(
-        tracks: List<SpotifyPlaylistTrack>,
+        tracks: List<ForeignTrack>,
         onProgress: suspend (Int) -> Unit,
-    ): List<Pair<SpotifyPlaylistTrack, com.maxrave.domain.data.model.browse.album.Track?>> =
+    ): List<Pair<ForeignTrack, com.maxrave.domain.data.model.browse.album.Track?>> =
         coroutineScope {
             val semaphore = Semaphore(MATCH_CONCURRENCY)
             val progressLock = Mutex()
@@ -464,7 +497,7 @@ internal class PlaylistImportRepositoryImpl(
                 }.awaitAll()
         }
 
-    private suspend fun matchOne(track: SpotifyPlaylistTrack): com.maxrave.domain.data.model.browse.album.Track? {
+    private suspend fun matchOne(track: ForeignTrack): com.maxrave.domain.data.model.browse.album.Track? {
         if (track.name.isBlank()) return null
         val results =
             youTube
@@ -501,10 +534,126 @@ internal class PlaylistImportRepositoryImpl(
             )
         }
 
-    private suspend fun readRecord(localPlaylistId: Long): SpotifyImportRecord? =
+    private suspend fun readRecord(localPlaylistId: Long): ImportRecord? =
         dataStoreManager.getString(recordKey(localPlaylistId)).first()?.let {
-            runCatching { json.decodeFromString(SpotifyImportRecord.serializer(), it) }.getOrNull()
+            runCatching { json.decodeFromString(ImportRecord.serializer(), it) }.getOrNull()
         }
+
+    // ── Apple Music ─────────────────────────────────────────────────────
+
+    override val appleMusicSignedIn: Flow<Boolean> =
+        dataStoreManager.getString(APPLE_USER_TOKEN_KEY).map { !it.isNullOrBlank() }.distinctUntilChanged()
+
+    override suspend fun signInAppleMusic(userToken: String): Result<Unit> =
+        runCatching {
+            // Anything a header cannot carry is not a token; the check keeps a bad paste from crashing the request.
+            val token = userToken.trim().removePrefix("media-user-token=").trim('"')
+            require(token.length >= 20 && token.all { it in '!'..'~' }) { "That isn't an Apple Music token" }
+            appleMusic.getAMPage("/v1/me/storefront", token).getOrThrow()
+            dataStoreManager.putString(APPLE_USER_TOKEN_KEY, token)
+            Logger.i("Auth", "Apple Music: session saved")
+        }.onFailure { Logger.w("Auth", "Apple Music: session refused: ${it.message}") }
+
+    override suspend fun signOutAppleMusic() {
+        dataStoreManager.putString(APPLE_USER_TOKEN_KEY, "")
+        Logger.i("Auth", "Apple Music: session cleared")
+    }
+
+    override suspend fun appleMusicLibrary(): Result<List<ImportSource>> =
+        runCatching {
+            val playlists =
+                readApplePages("/v1/me/library/playlists?limit=100", appleUserToken()).map { item ->
+                    val name = item.attributes?.name.orEmpty()
+                    val favorites = item.attributes?.isFavoriteSongs == true || name.trim().lowercase() in APPLE_FAVORITES_NAMES
+                    ImportSource(
+                        service = ImportService.APPLE_MUSIC,
+                        id = if (favorites) ImportSource.APPLE_FAVORITES_PREFIX + item.id else item.id,
+                        title = name.ifBlank { "Untitled playlist" },
+                        thumbnail = item.artworkUrl(),
+                        owner = item.attributes?.curatorName,
+                    )
+                }
+            val (favorites, others) = playlists.distinctBy { it.id }.partition { it.isLikedSongs }
+            favorites + APPLE_LIBRARY + others
+        }.onFailure { Logger.w(TAG, "appleMusicLibrary failed: ${it.message}") }
+
+    private suspend fun previewApple(source: ImportSource): ImportSource {
+        if (source.id == ImportSource.APPLE_LIBRARY_SONGS) return APPLE_LIBRARY
+        val playlist = applePlaylist(source)
+        return source.copy(
+            title = playlist.attributes?.name.orEmpty(),
+            thumbnail = playlist.artworkUrl(),
+            owner = playlist.attributes?.curatorName,
+            // Apple gives no count, so one is known only when the first page is the whole playlist.
+            trackCount =
+                playlist.relationships
+                    ?.tracks
+                    ?.takeIf { it.next == null }
+                    ?.data
+                    ?.size,
+        )
+    }
+
+    private suspend fun readAllAppleTracks(source: ImportSource): ForeignPlaylist {
+        if (source.id == ImportSource.APPLE_LIBRARY_SONGS) {
+            val songs = readApplePages("/v1/me/library/songs?limit=100", appleUserToken())
+            return ForeignPlaylist(APPLE_LIBRARY.title, null, songs.map { it.toForeignTrack() }, songs.size)
+        }
+        val playlist = applePlaylist(source)
+        val songs =
+            if ('/' in source.id) {
+                val first = playlist.relationships?.tracks
+                first?.data.orEmpty() + first?.next?.let { readApplePages(it, userToken = null) }.orEmpty()
+            } else {
+                readApplePages("/v1/me/library/playlists/${source.appleLibraryId()}/tracks?limit=100", appleUserToken())
+            }
+        return ForeignPlaylist(playlist.attributes?.name.orEmpty(), playlist.artworkUrl(), songs.map { it.toForeignTrack() }, songs.size)
+    }
+
+    /** The playlist itself: public ones come with their first tracks, library ones without. */
+    private suspend fun applePlaylist(source: ImportSource): AMItem {
+        val item =
+            if ('/' in source.id) {
+                appleMusic.getAMPlaylist(source.id.substringBefore('/'), source.id.substringAfter('/')).getOrThrow()
+            } else {
+                appleMusic.getAMPage("/v1/me/library/playlists/${source.appleLibraryId()}", appleUserToken()).getOrThrow().data.firstOrNull()
+            }
+        return item ?: throw AMApiException(404)
+    }
+
+    /** Every item from [firstPath] on. An empty library playlist answers 404 rather than an empty page. */
+    private suspend fun readApplePages(
+        firstPath: String,
+        userToken: String?,
+    ): List<AMItem> {
+        val items = mutableListOf<AMItem>()
+        var path: String? = firstPath
+        while (path != null && items.size < MAX_IMPORT_TRACKS) {
+            val page =
+                appleMusic.getAMPage(path, userToken).getOrElse { error ->
+                    if ((error as? AMApiException)?.code == 404) null else throw error
+                } ?: break
+            items += page.data
+            // Apple's own next drops the page size, which would fall back to 25 a request.
+            path = page.next?.takeIf { it.startsWith("/v1/") }?.let { if ("limit=" in it) it else "$it${if ('?' in it) '&' else '?'}limit=100" }
+        }
+        return items
+    }
+
+    private suspend fun appleUserToken(): String =
+        dataStoreManager.getString(APPLE_USER_TOKEN_KEY).first()?.takeIf { it.isNotBlank() } ?: throw AppleLoginRequired()
+
+    private fun ImportSource.appleLibraryId() = id.removePrefix(ImportSource.APPLE_FAVORITES_PREFIX)
+
+    private fun AMItem.artworkUrl() = attributes?.artwork?.toImageUrl(APPLE_ARTWORK_SIZE, APPLE_ARTWORK_SIZE, format = "jpg", crop = "bb")
+
+    private fun AMItem.toForeignTrack() =
+        ForeignTrack(
+            id = attributes?.playParams?.catalogId ?: id,
+            name = attributes?.name.orEmpty(),
+            artists = listOfNotNull(attributes?.artistName),
+            durationMs = attributes?.durationInMillis ?: 0,
+        )
 
     // ── Tokens ──────────────────────────────────────────────────────────
 
@@ -555,9 +704,23 @@ internal class PlaylistImportRepositoryImpl(
 
     private class SpotifyLoginRequired : Exception("Sign in to Spotify to import this")
 
+    private class AppleLoginRequired : Exception("Sign in to Apple Music to import this")
+
     private fun Throwable.toProgressError() =
         PlaylistImportProgress.Error(
             message = message ?: "Import failed",
-            needsSpotifyLogin = this is SpotifyLoginRequired || (this is SpotifyApiException && message?.contains("not found") == true),
+            needsLogin =
+                when {
+                    this is SpotifyLoginRequired -> ImportService.SPOTIFY
+                    this is SpotifyApiException && message?.contains("not found") == true -> ImportService.SPOTIFY
+                    this is AppleLoginRequired -> ImportService.APPLE_MUSIC
+                    this is AMApiException && (code == 401 || code == 403) -> ImportService.APPLE_MUSIC
+                    else -> null
+                },
         )
+
+    private companion object {
+        val SPOTIFY_LIKED_SONGS = ImportSource(ImportService.SPOTIFY, ImportSource.LIKED_SONGS)
+        val APPLE_LIBRARY = ImportSource(ImportService.APPLE_MUSIC, ImportSource.APPLE_LIBRARY_SONGS, "Apple Music Library")
+    }
 }
