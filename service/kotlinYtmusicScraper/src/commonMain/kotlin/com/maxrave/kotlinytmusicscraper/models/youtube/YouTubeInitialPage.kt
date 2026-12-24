@@ -32,7 +32,10 @@ data class YouTubeInitialPage(
                 val vssId: String?,
                 @SerialName("languageCode")
                 val languageCode: String? = null,
-                // "asr" for YouTube's speech recognition, which is always in the spoken (sung) language.
+                /**
+                 * "asr" on captions YouTube generated itself by speech recognition, always in the spoken
+                 * (sung) language; absent on captions people wrote.
+                 */
                 @SerialName("kind")
                 val kind: String? = null,
             ) {

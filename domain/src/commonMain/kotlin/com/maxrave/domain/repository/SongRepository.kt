@@ -7,11 +7,13 @@ import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.comments.YouTubeComment
 import com.maxrave.domain.data.model.comments.YouTubeCommentsPage
 import com.maxrave.domain.data.model.download.DownloadProgress
+import com.maxrave.domain.data.model.genre.SongGenre
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.YouTubeLikeStatus
 import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 interface SongRepository {
     fun getAllSongs(limit: Int): Flow<List<SongEntity>>
@@ -55,6 +57,24 @@ interface SongRepository {
      */
     suspend fun runSmartDownloads(count: Int): Int
 
+    /** Downloads paused by Pause all or failed, waiting for Resume or Retry, oldest first. */
+    fun getPendingDownloads(): Flow<List<PendingDownloadEntity>>
+
+    suspend fun getPendingDownloads(reason: Int): List<PendingDownloadEntity>
+
+    /** Records [videoId] as paused or failed ([PendingDownloadEntity.PAUSED], [PendingDownloadEntity.FAILED]). */
+    suspend fun setPendingDownload(
+        videoId: String,
+        reason: Int,
+        title: String? = null,
+        thumbnail: String? = null,
+    )
+
+    suspend fun clearPendingDownload(videoId: String)
+
+    /** Clears the rows of [reason], or every row when it is null. */
+    suspend fun clearPendingDownloads(reason: Int? = null)
+
     /** Smart downloads switched off: removes every marked song, except the ones the user now keeps. */
     suspend fun clearSmartDownloads()
 
@@ -75,6 +95,35 @@ interface SongRepository {
     fun getSongById(id: String): Flow<SongEntity?>
 
     fun getSongAsFlow(id: String): Flow<SongEntity?>
+
+    /**
+     * Looks the song's genres up when a track starts, from the player handlers. Does nothing when
+     * [stored] is not null, local tracking is off, Downloaded music only is on, or the song is
+     * already being looked up. A failed request writes nothing, so the next start asks again.
+     */
+    fun requestGenres(
+        videoId: String,
+        stored: List<SongGenre>?,
+    )
+
+    /** The genres stored on the song's row as they change; null while never looked up. */
+    fun getSongGenres(videoId: String): Flow<List<SongGenre>?>
+
+    /**
+     * Looks the song's genres up now when its row has none (the Info sheet asks even with local
+     * tracking off). False when the request failed or Downloaded music only is on.
+     */
+    suspend fun lookUpGenres(videoId: String): Boolean
+
+    /** The `RDAT…` radio id of one genre, built the way the Radio builder builds it. */
+    fun genreRadioId(genre: SongGenre): String?
+
+    /**
+     * Shares the song's loudness, length, BPM, key and genres with the SimpMusic Lyrics server, from
+     * the player handlers once the song has been listened to. Does nothing unless "Help build lyrics
+     * database" is on, or in Downloaded music only; returns at once.
+     */
+    fun contributeAudioAnalysis(videoId: String)
 
     fun insertSong(songEntity: SongEntity): Flow<Long>
 

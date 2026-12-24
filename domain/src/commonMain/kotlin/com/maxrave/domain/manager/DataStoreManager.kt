@@ -1,8 +1,13 @@
 package com.maxrave.domain.manager
 
 import com.maxrave.domain.data.model.discord.DiscordSession
+import com.maxrave.domain.data.model.lyrics.LyricsSourceSetting
 import com.maxrave.domain.data.model.network.ProxyConfiguration
+import com.maxrave.domain.data.player.CrossfeedLevel
 import com.maxrave.domain.data.player.EightDDirection
+import com.maxrave.domain.data.player.EqualizerSettings
+import com.maxrave.domain.data.player.ModulationType
+import com.maxrave.domain.data.player.NightLevel
 import com.maxrave.domain.data.player.ReverbPreset
 import kotlinx.coroutines.flow.Flow
 
@@ -144,9 +149,25 @@ interface DataStoreManager {
 
     suspend fun setEnableTranslateLyric(enable: Boolean)
 
-    val lyricsProvider: Flow<String>
+    /** Every lyrics source in the order the user wants them asked. Emits only when the list changes. */
+    val lyricsSources: Flow<List<LyricsSourceSetting>>
 
-    suspend fun setLyricsProvider(provider: String)
+    suspend fun setLyricsSources(sources: List<LyricsSourceSetting>)
+
+    /** Keep asking further sources when one has lyrics without word times. */
+    val preferWordSyncedLyrics: Flow<Boolean>
+
+    suspend fun setPreferWordSyncedLyrics(prefer: Boolean)
+
+    /** For a video, YouTube's own transcript first, even with the YouTube source off; the list only when it has none. */
+    val youtubeTranscriptForVideos: Flow<Boolean>
+
+    suspend fun setYoutubeTranscriptForVideos(on: Boolean)
+
+    /** Whether YouTube captions may be ones YouTube generated itself; written ones still come first. */
+    val youtubeAutoCaptions: Flow<Boolean>
+
+    suspend fun setYoutubeAutoCaptions(on: Boolean)
 
     val translationLanguage: Flow<String>
 
@@ -169,6 +190,29 @@ interface DataStoreManager {
     val radioAudioOnly: Flow<String>
 
     suspend fun setRadioAudioOnly(audioOnly: Boolean)
+
+    /**
+     * Whether radios and the queue Endless queue extends skip songs by channels on AiSList.
+     * Scoped like [radioAudioOnly]: a playlist or album the user picked plays what it contains.
+     */
+    val skipAiArtists: Flow<String>
+
+    suspend fun setSkipAiArtists(skip: Boolean)
+
+    /** Move on when a song disliked on YouTube comes up by itself. Off by default. */
+    val skipDislikedSongs: Flow<Boolean>
+
+    suspend fun setSkipDislikedSongs(skip: Boolean)
+
+    /** Pause at volume zero, and play again when the volume comes back. Off by default. */
+    val pauseWhenMuted: Flow<Boolean>
+
+    suspend fun setPauseWhenMuted(pause: Boolean)
+
+    /** Start podcasts and long tracks where they stopped. On by default. */
+    val resumeLongTracks: Flow<Boolean>
+
+    suspend fun setResumeLongTracks(resume: Boolean)
 
     val playerVolume: Flow<Float>
 
@@ -204,14 +248,13 @@ interface DataStoreManager {
 
     suspend fun setEqualizerEnabled(enabled: Boolean)
 
-    val equalizerBands: Flow<String>
+    /**
+     * The curve, its preamp and the AutoEq profile last imported, read and written in one piece: the
+     * moment between a boosted curve and the headroom it needs is a moment that clips.
+     */
+    val equalizerCurve: Flow<EqualizerSettings>
 
-    suspend fun setEqualizerBands(bandsDb: List<Float>)
-
-    /** Equalizer preamp in dB. Usually negative: it is what stops a boosted curve from clipping. */
-    val equalizerPreamp: Flow<Float>
-
-    suspend fun setEqualizerPreamp(preampDb: Float)
+    suspend fun setEqualizerCurve(curve: EqualizerSettings)
 
     /**
      * One of [EQUALIZER_TYPE_BUILT_IN], [EQUALIZER_TYPE_SYSTEM]. Android only — Desktop has no system
@@ -221,19 +264,13 @@ interface DataStoreManager {
 
     suspend fun setEqualizerType(type: String)
 
-    /**
-     * The AutoEq profile last imported, as `"<label>\n<comma-separated gains>"`.
-     *
-     * Label and curve share one key on purpose. The label is only shown while the equalizer still
-     * holds exactly those gains, so storing them apart would create two values that have to agree
-     * — and a moment during the write where they do not.
-     */
+    /** The AutoEq profile last imported, as [EqualizerSettings.autoEqProfile] writes it, or empty. */
     val equalizerAutoEqProfile: Flow<String>
 
-    suspend fun setEqualizerAutoEqProfile(
-        label: String,
-        bandsDb: List<Float>,
-    )
+    /** Whether each output keeps an equalizer curve of its own. Off by default: one curve for all. */
+    val equalizerPerOutput: Flow<Boolean>
+
+    suspend fun setEqualizerPerOutput(enabled: Boolean)
 
     /**
      * Whether the echo is applied at all.
@@ -305,6 +342,69 @@ interface DataStoreManager {
     val eightDPeriodSeconds: Flow<Float>
 
     suspend fun setEightDPeriodSeconds(seconds: Float)
+
+    /** Chorus or flanger, with the values kept while it is off, as for every effect here. */
+    val modulationEnabled: Flow<Boolean>
+
+    suspend fun setModulationEnabled(enabled: Boolean)
+
+    val modulationType: Flow<ModulationType>
+
+    suspend fun setModulationType(type: ModulationType)
+
+    /** Sweeps per second. */
+    val modulationSpeedHz: Flow<Float>
+
+    suspend fun setModulationSpeedHz(speedHz: Float)
+
+    /** How far the sweep reaches, 0..1. */
+    val modulationDepth: Flow<Float>
+
+    suspend fun setModulationDepth(depth: Float)
+
+    /** Level of the swept copy against the dry signal, 0..1. */
+    val modulationMix: Flow<Float>
+
+    suspend fun setModulationMix(mix: Float)
+
+    val distortionEnabled: Flow<Boolean>
+
+    suspend fun setDistortionEnabled(enabled: Boolean)
+
+    /** 0..1 */
+    val distortionAmount: Flow<Float>
+
+    suspend fun setDistortionAmount(amount: Float)
+
+    val crossfeedEnabled: Flow<Boolean>
+
+    suspend fun setCrossfeedEnabled(enabled: Boolean)
+
+    val crossfeedLevel: Flow<CrossfeedLevel>
+
+    suspend fun setCrossfeedLevel(level: CrossfeedLevel)
+
+    val nightModeEnabled: Flow<Boolean>
+
+    suspend fun setNightModeEnabled(enabled: Boolean)
+
+    val nightModeLevel: Flow<NightLevel>
+
+    suspend fun setNightModeLevel(level: NightLevel)
+
+    /** Mono and balance share one switch. */
+    val outputMixEnabled: Flow<Boolean>
+
+    suspend fun setOutputMixEnabled(enabled: Boolean)
+
+    val outputMono: Flow<Boolean>
+
+    suspend fun setOutputMono(mono: Boolean)
+
+    /** -1 left .. 1 right. */
+    val outputBalance: Flow<Float>
+
+    suspend fun setOutputBalance(balance: Float)
 
     val syncFollowToYouTube: Flow<String>
 
@@ -640,6 +740,21 @@ interface DataStoreManager {
 
     suspend fun setLastfmScrobbleEnabled(enabled: Boolean)
 
+    /** ListenBrainz user token, pasted from listenbrainz.org/settings. Valid until the user resets it there. */
+    val listenBrainzToken: Flow<String>
+
+    /** The ListenBrainz username the token belongs to, kept only so settings can show it. */
+    val listenBrainzUsername: Flow<String>
+
+    suspend fun setListenBrainzSession(
+        token: String,
+        username: String,
+    )
+
+    val listenBrainzScrobbleEnabled: Flow<String>
+
+    suspend fun setListenBrainzScrobbleEnabled(enabled: Boolean)
+
     val localTrackingEnabled: Flow<String>
 
     suspend fun setLocalTrackingEnabled(enabled: Boolean)
@@ -728,9 +843,15 @@ interface DataStoreManager {
         const val AI_PROVIDER_OPENAI = "openai"
         const val AI_PROVIDER_CUSTOM_OPENAI = "custom_openai"
 
+        /** Kilo's gateway: lyrics translation works with no key, and it has a default model. */
+        const val AI_PROVIDER_KILO = "kilo"
+
+        /** Kilo's own router over its free models, the one model that needs no account. */
+        const val AI_KILO_MODEL = "kilo-auto/free"
+
         /**
          * OpenAI-compatible providers the AI client has a preset base URL for, as stored setting →
-         * provider name. None has a default model, so Settings asks for a model ID.
+         * provider name. None but [AI_PROVIDER_KILO] has a default model, so Settings asks for a model ID.
          */
         val AI_PROVIDER_PRESETS: Map<String, String> =
             linkedMapOf(
@@ -743,6 +864,7 @@ interface DataStoreManager {
                 "fireworks" to "Fireworks AI",
                 "cerebras" to "Cerebras",
                 "anthropic" to "Anthropic",
+                AI_PROVIDER_KILO to "Kilo (free, no API key)",
             )
 
         const val LOCAL_PLAYLIST_FILTER_OLDER_FIRST = "older_first"

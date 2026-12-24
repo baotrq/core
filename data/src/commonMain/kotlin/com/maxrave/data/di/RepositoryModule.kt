@@ -8,41 +8,52 @@ import com.maxrave.data.repository.AlbumRepositoryImpl
 import com.maxrave.data.repository.AnalyticsRepositoryImpl
 import com.maxrave.data.repository.ArtistRepositoryImpl
 import com.maxrave.data.repository.AutoEqRepositoryImpl
+import com.maxrave.data.repository.BlockedContentRepositoryImpl
 import com.maxrave.data.lyrics.LyricsRomanizerRepositoryImpl
 import com.maxrave.data.repository.CommonRepositoryImpl
 import com.maxrave.data.repository.DiscordRepositoryImpl
+import com.maxrave.data.repository.EqualizerRepositoryImpl
 import com.maxrave.data.repository.HomeRepositoryImpl
 import com.maxrave.data.repository.ImportRepositoryImpl
 import com.maxrave.data.repository.LocalPlaylistRepositoryImpl
 import com.maxrave.data.repository.LyricsCanvasRepositoryImpl
 import com.maxrave.data.repository.PlaylistImportRepositoryImpl
+import com.maxrave.data.repository.PlaybackPositionRepositoryImpl
 import com.maxrave.data.repository.PlaylistRepositoryImpl
 import com.maxrave.data.repository.PodcastRepositoryImpl
+import com.maxrave.data.repository.RecognitionHistoryRepositoryImpl
 import com.maxrave.data.repository.SearchRepositoryImpl
 import com.maxrave.data.repository.SongRepositoryImpl
 import com.maxrave.data.repository.StreamRepositoryImpl
 import com.maxrave.data.repository.TasteRepositoryImpl
 import com.maxrave.data.repository.UpdateRepositoryImpl
+import com.maxrave.data.repository.UsageStatisticsRepositoryImpl
+import com.maxrave.data.dataStore.createLocalDataStore
 import com.maxrave.domain.repository.AccountRepository
 import com.maxrave.domain.repository.AlbumRepository
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.ArtistRepository
 import com.maxrave.domain.repository.AutoEqRepository
+import com.maxrave.domain.repository.BlockedContentRepository
 import com.maxrave.domain.repository.LyricsRomanizerRepository
 import com.maxrave.domain.repository.CommonRepository
 import com.maxrave.domain.repository.DiscordRepository
+import com.maxrave.domain.repository.EqualizerRepository
 import com.maxrave.domain.repository.HomeRepository
 import com.maxrave.domain.repository.ImportRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.LyricsCanvasRepository
 import com.maxrave.domain.repository.PlaylistImportRepository
+import com.maxrave.domain.repository.PlaybackPositionRepository
 import com.maxrave.domain.repository.PlaylistRepository
 import com.maxrave.domain.repository.PodcastRepository
+import com.maxrave.domain.repository.RecognitionHistoryRepository
 import com.maxrave.domain.repository.SearchRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.repository.TasteRepository
 import com.maxrave.domain.repository.UpdateRepository
+import com.maxrave.domain.repository.UsageStatisticsRepository
 import org.koin.core.qualifier.named
 import org.koin.dsl.module
 
@@ -87,11 +98,11 @@ val repositoryModule =
         }
 
         single<HomeRepository>(createdAtStart = true) {
-            HomeRepositoryImpl(get(), get())
+            HomeRepositoryImpl(get(), get(), get())
         }
 
         single<ImportRepository>(createdAtStart = true) {
-            ImportRepositoryImpl(get())
+            ImportRepositoryImpl(get(), get())
         }
 
         single<PlaylistImportRepository> {
@@ -107,7 +118,7 @@ val repositoryModule =
         }
 
         single<PlaylistRepository>(createdAtStart = true) {
-            PlaylistRepositoryImpl(get(), get(), get())
+            PlaylistRepositoryImpl(get(), get(), get(), get(), get())
         }
 
         single<PodcastRepository>(createdAtStart = true) {
@@ -119,7 +130,7 @@ val repositoryModule =
         }
 
         single<SongRepository>(createdAtStart = true) {
-            SongRepositoryImpl(get(), get(), get())
+            SongRepositoryImpl(get(), get(), get(), get(), get(), get(), get())
         }
 
         single<StreamRepository>(createdAtStart = true) {
@@ -131,11 +142,31 @@ val repositoryModule =
         }
 
         single<AnalyticsRepository>(createdAtStart = true) {
-            AnalyticsRepositoryImpl(get())
+            AnalyticsRepositoryImpl(get(), get())
         }
 
         // Lazy: only the taste card in Library asks for it.
         single<TasteRepository> {
             TasteRepositoryImpl(get(), get())
+        }
+
+        single<UsageStatisticsRepository> {
+            UsageStatisticsRepositoryImpl(createLocalDataStore("usage_statistics"))
+        }
+
+        single<BlockedContentRepository> {
+            BlockedContentRepositoryImpl(get())
+        }
+
+        single<PlaybackPositionRepository> {
+            PlaybackPositionRepositoryImpl(get())
+        }
+
+        single<EqualizerRepository> {
+            EqualizerRepositoryImpl(get(), get(), get())
+        }
+
+        single<RecognitionHistoryRepository> {
+            RecognitionHistoryRepositoryImpl(get())
         }
     }

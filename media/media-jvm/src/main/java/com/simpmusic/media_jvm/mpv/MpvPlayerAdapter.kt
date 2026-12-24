@@ -33,9 +33,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import com.maxrave.ktorext.network.AppNetwork
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -45,6 +48,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.lastOrNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -98,6 +102,21 @@ class MpvPlayerAdapter(
     init {
         if (MpvLibrary.INSTANCE == null) {
             Logger.e(TAG, "libmpv not available — playback will fail until mpv is installed.")
+        }
+
+        // A precached track holds the link it was opened with, direct or through StreamRelay as the
+        // settings were then, and keeps using it for every later read: after a change of proxy, Secure
+        // DNS or "Downloaded music only" it is dropped and precached again under the new settings.
+        coroutineScope.launch {
+            AppNetwork.settings
+                .map { Triple(it.proxy, it.dohUrl, it.offlineOnly) }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    cancelPrecaching()
+                    clearPrecacheExceptCurrentInternal()
+                    triggerPrecachingInternal()
+                }
         }
 
         // Load crossfade settings
@@ -229,6 +248,10 @@ class MpvPlayerAdapter(
 
     /** See MediaPlayerInterface.crossfadeSuppressed — set while in a Listen Together room. */
     override var crossfadeSuppressed: Boolean = false
+
+    /** See MediaPlayerInterface.crossfadeHeldBySleepTimer. */
+    @Volatile
+    override var crossfadeHeldBySleepTimer: Boolean = false
 
     @Volatile
     private var crossfadeDurationMs = 5000
@@ -1365,9 +1388,19 @@ class MpvPlayerAdapter(
         forEachLiveHandle { it.setEightD(null) }
     }
 
-    /** 8D bookkeeping every listened-to handle needs: the first install, and the live phase after each seek. */
+    /**
+     * Bookkeeping every listened-to handle needs: 8D's first install and its live phase after each seek,
+     * and a chorus or flanger that was waiting for audio.
+     */
     private open inner class EightDSyncListener : MpvPlayerEventAdapter() {
-        override fun restarted(player: MpvPlayer) = syncEightD(player)
+        override fun restarted(player: MpvPlayer) {
+            coroutineScope.launch {
+                // Looked at here rather than on the event thread: a setAudioEffects running right now may
+                // have found no audio yet and be about to raise the flag.
+                if (player.modulationWaiting) player.setAudioEffects(internalAudioEffects, ensureReverbIr(internalAudioEffects))
+            }
+            syncEightD(player)
+        }
 
         override fun seeking(player: MpvPlayer) = syncEightD(player)
 
@@ -1383,7 +1416,7 @@ class MpvPlayerAdapter(
     /**
      * Whether [next] differs from [previous] only in how much reverb is mixed in.
      *
-     * Everything else — a different preset, a changed delay, an effect switched on or off — needs
+     * Everything else — a different preset, any change of another effect — needs
      * a new graph, because the impulse response and the echo taps are baked into the filter string
      * at parse time. The mix alone is a live `amix` weight.
      */
@@ -1393,7 +1426,7 @@ class MpvPlayerAdapter(
     ): Boolean {
         val before = previous.reverb ?: return false
         val after = next.reverb ?: return false
-        return previous.delay == next.delay && before.preset == after.preset
+        return previous.copy(reverb = null) == next.copy(reverb = null) && before.preset == after.preset
     }
 
     // ========== Audio Output ==========
@@ -1404,6 +1437,56 @@ class MpvPlayerAdapter(
     /** The mpv device the user picked, or null for mpv's `auto` (the system default). */
     @Volatile
     private var preferredAudioDevice: String? = null
+
+    private val _activeOutput = MutableStateFlow<AudioOutput?>(null)
+
+    /**
+     * The device the user picked here, or else the system's default one. Moving only this app's stream to
+     * another device in the system's own mixer does not show: mpv does not say where its stream went.
+     */
+    override val activeOutput: StateFlow<AudioOutput?> = _activeOutput.asStateFlow()
+
+    init {
+        // Nothing tells when the system's default device changes, so it is asked, and only while somebody
+        // wants to know.
+        coroutineScope.launch {
+            _activeOutput.subscriptionCount.map { it > 0 }.distinctUntilChanged().collectLatest { wanted ->
+                if (!wanted) _activeOutput.value = null // nothing old to start from next time
+                while (wanted) {
+                    // Paused counts too: a curve can be edited before pressing play. Only a hidden, silent app rests.
+                    if (isPlaying || AppOnScreen.onScreen.value || _activeOutput.value == null) publishActiveOutput()
+                    delay(ACTIVE_OUTPUT_POLL_MS)
+                }
+            }
+        }
+    }
+
+    override suspend fun readSystemOutputMuted(): Boolean? {
+        // The system's mute keys act on its default device. A device picked here is left to the app's own volume.
+        if (preferredAudioDevice != null) return null
+        return withContext(Dispatchers.IO) { SystemDefaultOutput.readMuted() }
+    }
+
+    private suspend fun publishActiveOutput() {
+        val key =
+            preferredAudioDevice?.let(::audioOutputKey) ?: run {
+                val system = withContext(Dispatchers.IO) { SystemDefaultOutput.read() }
+                // Picked in the app while the answer was on its way: that pick has published itself.
+                if (preferredAudioDevice != null) return
+                system ?: DEFAULT_OUTPUT_KEY
+            }
+        // mpv only supplies the name. Its list is read again when the device is new to it.
+        if (_audioOutputs.value.none { it.key == key }) readAudioOutputs()
+        val listed = _audioOutputs.value.firstOrNull { it.key == key }
+        _activeOutput.value =
+            AudioOutput(
+                id = listed?.id ?: key,
+                name = listed?.name.orEmpty(),
+                kind = listed?.kind ?: AudioOutputKind.OTHER,
+                isActive = true,
+                key = key,
+            )
+    }
 
     override suspend fun loadWaveform(
         mediaId: String,
@@ -1460,6 +1543,7 @@ class MpvPlayerAdapter(
         coroutineScope.launch {
             forEachLiveHandle { it.setAudioDevice(preferredAudioDevice ?: MPV_AUTO_DEVICE) }
             readAudioOutputs()
+            if (_activeOutput.subscriptionCount.value > 0) publishActiveOutput()
         }
     }
 
@@ -1760,8 +1844,11 @@ class MpvPlayerAdapter(
      * always resolves to a single audio URL and never opens a video stream.
      */
     private fun buildPlaybackUrl(source: PlayableSource): String {
-        val audioSlave = source.audioSlaveUrl
-        return if (audioSlave != null) buildEdlUrl(source.url, audioSlave) else source.url
+        // Through StreamRelay while a proxy, Secure DNS or "Downloaded music only" is set; it rewrites
+        // a live playlist so its segments come through it as well.
+        val url = StreamRelay.wrap(source.url)
+        val audioSlave = source.audioSlaveUrl?.let { StreamRelay.wrap(it) }
+        return if (audioSlave != null) buildEdlUrl(url, audioSlave) else url
     }
 
     /**
@@ -2069,6 +2156,7 @@ class MpvPlayerAdapter(
         val shouldCrossfade =
             crossfadeEnabled &&
                 !crossfadeSuppressed &&
+                !crossfadeHeldBySleepTimer &&
                 // Repeat One loops this track through the branch below instead of fading into the next.
                 internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE &&
                 hasNextMediaItem() &&
@@ -2218,6 +2306,8 @@ class MpvPlayerAdapter(
                     // screen (the "black video until next/prev" bug).
                     localCurrentMediaItemIndex = nextIndex
                     unpinCurrent()
+                    // The incoming track's length, 0 until mpv knows it; the outgoing one must not stand in for it.
+                    cachedDuration = nextPlayer.length.coerceAtLeast(0L)
                     _currentVideoFrames.value = nextPlayer.videoFrames
                     notifyListeners {
                         onMediaItemTransition(
@@ -3050,6 +3140,7 @@ class MpvPlayerAdapter(
                             // crossfade during queue restore.
                             if (crossfadeEnabled &&
                                 !crossfadeSuppressed &&
+                                !crossfadeHeldBySleepTimer &&
                                 internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE &&
                                 !isCrossfading &&
                                 internalPlayWhenReady &&
@@ -3542,6 +3633,14 @@ class MpvPlayerAdapter(
 
 private const val MPV_AUTO_DEVICE = "auto"
 
+/** What an output is stored under when the system cannot say which device is its default. */
+private const val DEFAULT_OUTPUT_KEY = "default"
+private const val ACTIVE_OUTPUT_POLL_MS = 2_000L
+
+/** The system's own id of an mpv device: its name without the driver in front, which is mpv's business. */
+private fun audioOutputKey(mpvDevice: String): String =
+    if (mpvDevice == MPV_AUTO_DEVICE) DEFAULT_OUTPUT_KEY else mpvDevice.substringAfter('/')
+
 // The lyrics background's bass: how long a failed load waits (a failed decode re-runs the whole
 // track), and how many tracks stay in memory.
 private const val BASS_RETRY_MS = 30_000L
@@ -3575,6 +3674,7 @@ internal fun parseAudioOutputs(
                 // mpv says nothing about what a device is, so the type is left open.
                 kind = AudioOutputKind.OTHER,
                 isActive = name == active,
+                key = audioOutputKey(name),
             )
         }
     val systemDefault =
@@ -3583,6 +3683,7 @@ internal fun parseAudioOutputs(
             name = "",
             kind = AudioOutputKind.DEVICE_SPEAKER,
             isActive = active == MPV_AUTO_DEVICE || devices.none { it.isActive },
+            key = audioOutputKey(MPV_AUTO_DEVICE),
         )
     return listOf(systemDefault) + devices
 }

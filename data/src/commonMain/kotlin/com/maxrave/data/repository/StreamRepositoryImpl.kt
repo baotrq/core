@@ -11,7 +11,6 @@ import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.mediaService.SponsorSkipSegments
 import com.maxrave.domain.data.player.LiveStreamRegistry
-import com.maxrave.domain.data.player.MeteredNetwork
 import com.maxrave.domain.extension.isBefore
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
@@ -32,6 +31,10 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.maxrave.data.network.isOnMeteredNetwork
+import com.maxrave.domain.manager.NetworkPrefs
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 
 internal class StreamRepositoryImpl(
     private val localDataSource: LocalDataSource,
@@ -40,6 +43,81 @@ internal class StreamRepositoryImpl(
     // Its own scope: the search outlives the player request that started it.
     private val audioMetadataScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /**
+     * The quality the links stored in a song's row were resolved for, so a quality changed on the same
+     * network is caught too: under the videoId the audio itag it asked for, under the video-prefixed id
+     * the video itag. Recorded from the itags the request was made with, never from settings read again
+     * after it (they may have changed while it ran).
+     */
+    private val resolvedQuality = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    private suspend fun qualityFor(
+        dataStoreManager: DataStoreManager,
+        isVideo: Boolean,
+        metered: Boolean,
+    ): String =
+        if (isVideo) {
+            "v:" + videoItagFor(videoQualityLabel(dataStoreManager, metered))
+        } else {
+            "a:" + QUALITY.itagOf(audioQualityLabel(dataStoreManager, metered))
+        }
+
+    /** The video itag a "Video" quality label asks for. */
+    private fun videoItagFor(label: String): Int = VIDEO_QUALITY.itags.getOrNull(VIDEO_QUALITY.items.indexOf(label)) ?: ITAG.VIDEO_360P
+
+    init {
+        // iOS learns the network from a path monitor that answers a moment after it starts.
+        isOnMeteredNetwork()
+    }
+
+    /** The audio label in use on the current network: the mobile-data one when set and the network is metered. */
+    private suspend fun audioQualityLabel(
+        dataStoreManager: DataStoreManager,
+        metered: Boolean,
+    ): String =
+        dataStoreManager.getString(NetworkPrefs.MOBILE_QUALITY).first()?.takeIf { metered && it.isNotEmpty() }
+            ?: dataStoreManager.quality.first()
+
+    private suspend fun videoQualityLabel(
+        dataStoreManager: DataStoreManager,
+        metered: Boolean,
+    ): String =
+        dataStoreManager.getString(NetworkPrefs.MOBILE_VIDEO_QUALITY).first()?.takeIf { metered && it.isNotEmpty() }
+            ?: dataStoreManager.videoQuality.first()
+
+    override suspend fun storedFormatFitsNetwork(
+        dataStoreManager: DataStoreManager,
+        videoId: String,
+        isVideo: Boolean,
+    ): Boolean {
+        val key = if (isVideo) "${MERGING_DATA_TYPE.VIDEO}$videoId" else videoId
+        val now = isOnMeteredNetwork()
+        val wanted = qualityFor(dataStoreManager, isVideo, now)
+        // Unknown after a restart (the map lives in memory): the stored row answers by its own itag.
+        val stored = resolvedQuality.value[key] ?: return storedRowMatches(dataStoreManager, videoId, isVideo, now)
+        return stored == wanted
+    }
+
+    /**
+     * The song's stored row carries the itag of the link it holds: it fits when that is the itag the
+     * current choice asks for (or its 256 kbps twin), whatever the choice was when it was resolved.
+     * A link from a fallback stream fails this and is resolved once more, after which the map knows it.
+     */
+    private suspend fun storedRowMatches(
+        dataStoreManager: DataStoreManager,
+        videoId: String,
+        isVideo: Boolean,
+        metered: Boolean,
+    ): Boolean {
+        val row = localDataSource.getNewFormat(videoId) ?: return false
+        return if (isVideo) {
+            val wanted = videoItagFor(videoQualityLabel(dataStoreManager, metered))
+            row.videoUrl?.let { url -> Regex("[?&]itag=(\\d+)").find(url)?.groupValues?.get(1)?.toIntOrNull() } == wanted
+        } else {
+            val wanted = QUALITY.itagOf(audioQualityLabel(dataStoreManager, metered))
+            row.itag == wanted || row.itag == ITAG.highQualityTwinOf(wanted)
+        }
+    }
     override suspend fun insertNewFormat(newFormat: NewFormatEntity) =
         withContext(Dispatchers.IO) {
             localDataSource.insertNewFormat(newFormat)
@@ -96,35 +174,34 @@ internal class StreamRepositoryImpl(
         isDownloading: Boolean,
         isVideo: Boolean,
         muxed: Boolean,
+        audioMimeType: String?,
+        keepItag: Int?,
     ): Flow<String?> =
         flow {
+            // Playback on mobile data takes the mobile-data quality when one is set (Media quality page).
+            val metered = !isDownloading && isOnMeteredNetwork()
             val itag =
-                // Car mode downloads at the streaming quality: its offline copies stand in for streams.
-                if (isDownloading && dataStoreManager.carMode.first() != DataStoreManager.TRUE) {
-                    QUALITY.itagOf(dataStoreManager.downloadQuality.first())
-                } else {
-                    // Only playback follows the network. A Car mode download arrives here too, and it
-                    // is kept for good, so it stays at the main quality whatever it was fetched over.
-                    val mobileQuality =
-                        if (!isDownloading && MeteredNetwork.check()) {
-                            dataStoreManager.getString(DataStoreManager.MOBILE_QUALITY_KEY).first()?.takeIf { it.isNotBlank() }
-                        } else {
-                            null
-                        }
-                    QUALITY.itagOf(mobileQuality ?: dataStoreManager.quality.first())
+                when {
+                    keepItag != null && !isVideo -> keepItag
+                    // Car mode downloads at the streaming quality: its offline copies stand in for streams.
+                    // [metered] is false for every download, so those copies never take the mobile quality.
+                    isDownloading && dataStoreManager.carMode.first() != DataStoreManager.TRUE ->
+                        QUALITY.itagOf(dataStoreManager.downloadQuality.first())
+                    else -> QUALITY.itagOf(audioQualityLabel(dataStoreManager, metered))
                 }
             val videoItag =
                 if (!muxed) {
-                    VIDEO_QUALITY.itags.getOrNull(
-                        VIDEO_QUALITY.items.indexOf(
+                    if (keepItag != null && isVideo) {
+                        keepItag
+                    } else {
+                        videoItagFor(
                             if (isDownloading) {
                                 dataStoreManager.videoDownloadQuality.first()
                             } else {
-                                dataStoreManager.videoQuality.first()
+                                videoQualityLabel(dataStoreManager, metered)
                             },
-                        ),
-                    )
-                        ?: ITAG.VIDEO_360P
+                        )
+                    }
                 } else {
                     ITAG.MUXED_360P
                 }
@@ -184,11 +261,28 @@ internal class StreamRepositoryImpl(
                             ?: formatList.find { it.itag == ITAG.VIDEO_360P }
                             ?: formatList.find { !it.isAudio && it.url.isNullOrEmpty().not() }
                     val audioTwinItag = ITAG.highQualityTwinOf(itag)
+                    // Only a caller that names a decodable audio type (iOS/AVFoundation) narrows the choice;
+                    // with none, Android and Desktop pick exactly as before.
+                    val compatibleAudio = if (audioMimeType == null) formatList else
+                        formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
                     val audioFormat =
-                        formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
-                            formatList.find { it.itag == audioTwinItag }
+                        if (audioMimeType == null) {
+                            formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
+                                formatList.find { it.itag == audioTwinItag }
+                            } else {
+                                formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
+                            }
                         } else {
-                            formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
+                            // The Opus itags the settings name are not AAC, so each step maps to its AAC
+                            // rendition: Low 139 (~48 kbps), Medium 140 (~128 kbps), High 141 (256 kbps).
+                            // Missing that one, the stream nearest the step's rate is taken, so a
+                            // non-Premium "High" lands on 140 and a "Low" never jumps to the top rate.
+                            val aacItag = ITAG.aacStepOf(itag)
+                            val targetBps = ITAG.aacKbpsOf(itag) * 1000
+                            compatibleAudio.find { it.itag == aacItag }
+                                ?: compatibleAudio
+                                    .filter { it.url.isNullOrEmpty().not() }
+                                    .minByOrNull { kotlin.math.abs((it.bitrate ?: 0) - targetBps) }
                         }
                     var format =
                         if (isVideo) {
@@ -196,6 +290,10 @@ internal class StreamRepositoryImpl(
                         } else {
                             audioFormat
                         }
+                    if (format == null && audioMimeType != null && !isVideo && !muxed) {
+                        format = compatibleAudio.maxByOrNull { it.bitrate ?: 0 }
+                        if (format == null) { emit(null); return@onSuccess }
+                    }
                     if (format == null) {
                         format = formatList.lastOrNull { it.url.isNullOrEmpty().not() }
                     }
@@ -281,6 +379,16 @@ internal class StreamRepositoryImpl(
                             author = response.videoDetails?.author ?: "",
                             durationSecond = durationSecond,
                         )
+                    }
+                    // Recorded with the row it describes, so a failed resolution never vouches for an older link.
+                    // Only the song's own row: besides its audio link it carries the video link the player
+                    // reads (the video-prefixed row is never played from), so it answers for both keys. A
+                    // download writes the same row with its own quality, so it is recorded too.
+                    if (!VIDEO_QUALITY.itags.contains(format?.itag)) {
+                        // Bounded: one entry per video played this run is plenty to remember.
+                        resolvedQuality.update {
+                            (if (it.size > 500) emptyMap() else it) + (videoId to "a:$itag") + ("${MERGING_DATA_TYPE.VIDEO}$videoId" to "v:$videoItag")
+                        }
                     }
                     if (data.first != null) {
                         emit(
