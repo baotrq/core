@@ -156,6 +156,8 @@ fun CookieItem.toNetScapeString(): String =
  * Handles both named entities (e.g. &amp;) and numeric entities (e.g. &#39; &#x27;).
  */
 fun decodeHtmlEntities(text: String): String {
+    // Nearly every title: nothing to decode, and this runs while screens are being built.
+    if ('&' !in text) return text
     // Named HTML entities
     val namedEntities =
         mapOf(

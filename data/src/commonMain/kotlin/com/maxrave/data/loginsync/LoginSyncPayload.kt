@@ -17,6 +17,7 @@ internal val loginSyncJson = Json { ignoreUnknownKeys = true }
 internal data class LoginBundle(
     val youtube: YouTubeLogin? = null,
     val spotifySpDc: String? = null,
+    // Fork: upstream moved Discord to OAuth and dropped this; this build still signs in with the token.
     val discordToken: String? = null,
     val lastfm: LastfmLogin? = null,
     val aiSettings: SettingsGroup? = null,

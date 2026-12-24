@@ -13,7 +13,9 @@ kotlin {
 
 android {
     namespace = "com.maxrave.media3.ui"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         minSdk = 26
@@ -58,6 +60,7 @@ dependencies {
 
     implementation(project(":common"))
     implementation(project(":domain"))
+    implementation(projects.ktorExt)
 
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)

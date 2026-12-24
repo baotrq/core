@@ -19,7 +19,9 @@ kotlin {
 
 android {
     namespace = "com.maxrave.media3"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         minSdk = 26
@@ -53,6 +55,7 @@ dependencies {
 
     implementation(projects.common)
     implementation(projects.domain)
+    implementation(projects.ktorExt)
 
     // Koin
     implementation(platform(libs.koin.bom))

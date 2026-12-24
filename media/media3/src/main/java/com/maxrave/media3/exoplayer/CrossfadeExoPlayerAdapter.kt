@@ -1,5 +1,6 @@
 package com.maxrave.media3.exoplayer
 
+import androidx.media3.datasource.HttpDataSource
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioDeviceInfo
@@ -24,6 +25,7 @@ import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
+import com.maxrave.domain.data.player.EffectStage
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.GenericCastState
@@ -50,6 +52,7 @@ import com.maxrave.media3.audio.EightDAudioProcessor
 import com.maxrave.media3.audio.EqualizerAudioProcessor
 import com.maxrave.media3.audio.EqualizerCurve
 import com.maxrave.media3.audio.SleepFadeAudioProcessor
+import com.maxrave.media3.audio.StereoEffectsAudioProcessor
 import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
 import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
@@ -200,8 +203,8 @@ internal class CrossfadeExoPlayerAdapter(
     private var internalEqualizerCurve: EqualizerCurve = EqualizerCurve.FLAT
 
     /**
-     * The delay and reverb settings in force. Read exactly like [internalEqualizerCurve]: every
-     * player's [EchoAudioProcessor] and [ConvolutionReverbAudioProcessor] sample it on every
+     * The effects in force. Read exactly like [internalEqualizerCurve]: every player's
+     * [EchoAudioProcessor], [ConvolutionReverbAudioProcessor] and [StereoEffectsAudioProcessor]s sample it on every
      * buffer, so one write covers both players of a crossfade and every precached one without any
      * of them having to be found first.
      */
@@ -270,6 +273,7 @@ internal class CrossfadeExoPlayerAdapter(
         AudioManager.OnAudioFocusChangeListener { focusChange ->
             when (focusChange) {
                 AudioManager.AUDIOFOCUS_GAIN -> {
+                    hasAudioFocus = true
                     // Don't fight the crossfade ramp; while crossfading it owns the volume.
                     if (!isCrossfading) currentPlayer?.volume = internalVolume
                     if (resumeOnFocusGain) {
@@ -286,7 +290,9 @@ internal class CrossfadeExoPlayerAdapter(
                 }
 
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                    // Temporary loss (e.g. an incoming call): pause and remember to resume.
+                    // Temporary loss (e.g. an incoming call): pause and remember to resume. Focus is
+                    // not held until it comes back, so a play meanwhile asks for it again (#2207).
+                    hasAudioFocus = false
                     resumeOnFocusGain = internalState == InternalState.PLAYING
                     pause()
                 }
@@ -313,19 +319,81 @@ internal class CrossfadeExoPlayerAdapter(
             .build()
     }
 
-    /** Request app-level audio focus once; idempotent while focus is held. */
+    /**
+     * Requests app-level audio focus unless it is held. [hasAudioFocus] follows the focus changes:
+     * a transient loss clears it (it used to stay set, so a play during the loss, such as Android
+     * Auto resuming as the car connects, started without focus and the car showed playing over
+     * silence, #2207), and regaining focus sets it again. While ducked under a navigation prompt
+     * focus is still held, and asking again would take it from the navigation app and cut the
+     * prompt off, so nothing is asked then.
+     */
     private fun requestAudioFocusInternal(): Boolean {
         val am = audioManager ?: return true
         if (hasAudioFocus) return true
         val granted = am.requestAudioFocus(audioFocusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         hasAudioFocus = granted
+        // Holding focus again by request rather than by a GAIN (Play pressed during a transient loss:
+        // the transient owner is the one that loses it, so no GAIN follows) ends the wait to resume,
+        // or a later GAIN after ducking would restart playback the user had paused since.
+        if (granted) resumeOnFocusGain = false
         Logger.d(TAG, "requestAudioFocus -> granted=$granted")
         return granted
     }
 
+    /**
+     * A phone or VoIP call is ringing, screened, redirected or in progress: the one case a refused
+     * focus keeps music paused. The screening and redirect modes are plain ints that older releases
+     * never report, so comparing against them is safe on every API level.
+     */
+    @SuppressLint("InlinedApi")
+    private fun isInCall(): Boolean =
+        when (audioManager?.mode) {
+            AudioManager.MODE_IN_CALL,
+            AudioManager.MODE_IN_COMMUNICATION,
+            AudioManager.MODE_RINGTONE,
+            AudioManager.MODE_CALL_SCREENING,
+            AudioManager.MODE_CALL_REDIRECT,
+            AudioManager.MODE_COMMUNICATION_REDIRECT,
+            -> true
+
+            else -> false
+        }
+
+    private var focusRetryJob: Job? = null
+
+    /**
+     * A start that went ahead without focus (refused outside a call: on Android 15 the app is not yet
+     * a foreground service at that moment) asks again once playback has brought the service up, so it
+     * is not left playing without focus: the car may show playing over silence (#2207), and the next
+     * track change would ask while a navigation prompt holds focus and cut the prompt off.
+     */
+    private fun retryAudioFocusWhilePlaying() {
+        if (hasAudioFocus) return
+        focusRetryJob?.cancel()
+        focusRetryJob =
+            coroutineScope.launch {
+                repeat(FOCUS_RETRY_ATTEMPTS) {
+                    delay(FOCUS_RETRY_DELAY_MS)
+                    if (internalState != InternalState.PLAYING || hasAudioFocus) return@launch
+                    // Playing without focus, the app hears no LOSS_TRANSIENT when a call rings: pause
+                    // here. Unlike a held focus, no GAIN follows the call, so playback stays paused.
+                    if (isInCall()) {
+                        Logger.w(TAG, "Focus retry: a call started while playing without focus, pausing")
+                        pause()
+                        return@launch
+                    }
+                    if (requestAudioFocusInternal()) return@launch
+                }
+            }
+    }
+
+    /**
+     * Always abandons, whatever [hasAudioFocus] says: after a transient loss, or a request refused
+     * during a call, the app is still in the focus stack, and skipping this left it there with
+     * [resumeOnFocusGain] set, so the call ending started playback the user had stopped.
+     */
     private fun abandonAudioFocusInternal() {
         val am = audioManager ?: return
-        if (!hasAudioFocus) return
         am.abandonAudioFocusRequest(audioFocusRequest)
         hasAudioFocus = false
         resumeOnFocusGain = false
@@ -353,10 +421,18 @@ internal class CrossfadeExoPlayerAdapter(
      * next track, a crossfade partner or a precached handle cannot slip back to the old output.
      * Declared ahead of the first player built below, which reads it.
      */
-    private val outputRouter = AudioOutputRouter(context) { device -> applyPreferredAudioDevice(device) }
+    private val outputRouter =
+        AudioOutputRouter(
+            context = context,
+            isPlaying = { internalState == InternalState.PLAYING },
+            onPreferredChanged = { device -> applyPreferredAudioDevice(device) },
+        )
 
     override val audioOutputs: StateFlow<List<AudioOutput>>
         get() = outputRouter.outputs
+
+    override val activeOutput: StateFlow<AudioOutput?>
+        get() = outputRouter.activeOutput
 
     override fun selectAudioOutput(id: String?) = outputRouter.select(id)
 
@@ -364,6 +440,11 @@ internal class CrossfadeExoPlayerAdapter(
         mediaId: String,
         onProgress: (FloatArray) -> Unit,
     ): FloatArray? = waveformReader.read(mediaId, onProgress)
+
+    override fun bassPulse(
+        mediaId: String,
+        positionMs: Long,
+    ): Float = waveformReader.bassPulse(mediaId, positionMs)
 
     override fun refreshAudioOutputs() = outputRouter.refresh()
 
@@ -385,6 +466,10 @@ internal class CrossfadeExoPlayerAdapter(
 
     /** See MediaPlayerInterface.crossfadeSuppressed — set while in a Listen Together room. */
     override var crossfadeSuppressed: Boolean = false
+
+    /** See MediaPlayerInterface.crossfadeHeldBySleepTimer. */
+    @Volatile
+    override var crossfadeHeldBySleepTimer: Boolean = false
 
     @Volatile
     private var crossfadeDurationMs = 5000
@@ -618,6 +703,9 @@ internal class CrossfadeExoPlayerAdapter(
         val echo = EchoAudioProcessor { internalAudioEffects }
         val reverb = ConvolutionReverbAudioProcessor { internalAudioEffects }
         val eightD = EightDAudioProcessor(eightDOrbit)
+        val colour = StereoEffectsAudioProcessor(EffectStage.COLOUR) { internalAudioEffects }
+        val headphone = StereoEffectsAudioProcessor(EffectStage.HEADPHONE) { internalAudioEffects }
+        val outputMix = StereoEffectsAudioProcessor(EffectStage.OUTPUT) { internalAudioEffects }
 
         val perPlayerRenderers =
             object : DefaultRenderersFactory(context) {
@@ -630,19 +718,22 @@ internal class CrossfadeExoPlayerAdapter(
                         .Builder(context)
                         .setEnableFloatOutput(enableFloatOutput)
                         .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
+                        .setAudioOutputProvider(TrackFollowingOutputProvider(context, outputRouter::follow))
                         .setAudioProcessorChain(
                             object : DefaultAudioSink.DefaultAudioProcessorChain(
                                 // Equalizer first, matching the desktop graph, where the ten
                                 // `equalizer` entries sit ahead of everything else in mpv's `af`
                                 // list — it decides which stage a boost can clip in, and the
                                 // preamp that makes room for the boost belongs with it. Then the
-                                // two effects, and only then the crossfade filter: an echo tail
+                                // effects — chorus and distortion shape the sound the echo and
+                                // the reverb repeat; crossfeed and night mode work on all of it —
+                                // and only then the crossfade filter: an echo tail
                                 // and a reverb tail belong to the track that caused them, so the
                                 // crossfade has to be able to sweep them out along with it rather
                                 // than the other way round. The sleep fade is the master
-                                // attenuation; only the 8D pan, a gain matrix it commutes with,
-                                // comes after it (see below).
-                                arrayOf(equalizer, echo, reverb, crossfadeFilter, sleepFade),
+                                // attenuation; only 8D and mono/balance, gain matrices it
+                                // commutes with, come after it (see below).
+                                arrayOf(equalizer, colour, echo, reverb, headphone, crossfadeFilter, sleepFade),
                                 SilenceSkippingAudioProcessor(
                                     2_000_000,
                                     (20_000 / 2_000_000).toFloat(),
@@ -655,11 +746,13 @@ internal class CrossfadeExoPlayerAdapter(
                                 // Keep the existing chain/timing methods, but rotate the final
                                 // PCM after Sonic. One turn then lasts the selected wall-clock
                                 // duration even when playback speed or DJ tempo changes.
+                                // Mono and balance come last of all: what each ear gets, 8D
+                                // included.
                                 // DefaultAudioSink builds its pipeline from getAudioProcessors()
                                 // (media3 1.11.1 DefaultAudioSink.java:759).
-                                private val processorsWithEightD = super.getAudioProcessors() + eightD
+                                private val processorsAfterSonic = super.getAudioProcessors() + eightD + outputMix
 
-                                override fun getAudioProcessors(): Array<AudioProcessor> = processorsWithEightD
+                                override fun getAudioProcessors(): Array<AudioProcessor> = processorsAfterSonic
                             },
                         ).build().let { waveformReader.playbackSink(it, mediaId) }
             }
@@ -732,7 +825,13 @@ internal class CrossfadeExoPlayerAdapter(
             when (internalState) {
                 InternalState.READY, InternalState.ENDED, InternalState.PAUSED -> {
                     currentPlayer?.let { player ->
-                        requestAudioFocusInternal()
+                        // Stay paused during a call. Other refusals still play, as before: Android 15
+                        // refuses focus to an app that is neither on top nor in a foreground service,
+                        // which is exactly a Play pressed in the car or on a headset after a long pause.
+                        if (!requestAudioFocusInternal() && isInCall()) {
+                            Logger.w(TAG, "Play: refused audio focus during a call, staying paused")
+                            return@launch
+                        }
                         // At the end of the queue `play()` only sets playWhenReady, which does
                         // nothing while the player sits in STATE_ENDED — the press would look
                         // ignored. Rewind first so the last track replays.
@@ -743,6 +842,7 @@ internal class CrossfadeExoPlayerAdapter(
                         player.play()
                         transitionToState(InternalState.PLAYING)
                         internalPlayWhenReady = true
+                        retryAudioFocusWhilePlaying()
                     } ?: Logger.w(TAG, "Play called but currentPlayer is null")
                 }
 
@@ -1350,7 +1450,10 @@ internal class CrossfadeExoPlayerAdapter(
             castRemotePlayer?.let { remote ->
                 return remote.duration.takeIf { it > 0 } ?: 0L
             }
-            return currentPlayer?.duration ?: cachedDuration
+            // During a crossfade the timeline is the incoming track's, as the position poll and
+            // Desktop report it; the outgoing length made its lyrics and canvas fetch twice.
+            val timelinePlayer = if (isCrossfading) secondaryPlayer ?: currentPlayer else currentPlayer
+            return timelinePlayer?.duration ?: cachedDuration
         }
 
     override val bufferedPosition: Long
@@ -1594,7 +1697,7 @@ internal class CrossfadeExoPlayerAdapter(
     }
 
     /**
-     * Hand the delay and the reverb a new setting.
+     * Hand the effects a new setting.
      *
      * Nothing is pushed anywhere, for the reason [setEqualizer] pushes nothing: the value is
      * sampled per buffer. A fresh [AudioEffects] is allocated on every call precisely so each
@@ -1672,6 +1775,12 @@ internal class CrossfadeExoPlayerAdapter(
                     },
                 errorCodeName = error.errorCodeName,
                 message = error.message,
+                cause = error,
+                httpCode =
+                    generateSequence<Throwable>(error) { it.cause }
+                        .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                        .firstOrNull()
+                        ?.responseCode,
             )
         Logger.e(TAG, "Playback error: ${error.message}")
         listeners.forEach { it.onPlayerError(genericError) }
@@ -1687,6 +1796,7 @@ internal class CrossfadeExoPlayerAdapter(
         val oldState = internalState
         internalState = newState
         eightDOrbit.setPlaying(newState == InternalState.PLAYING)
+        if ((oldState == InternalState.PLAYING) != (newState == InternalState.PLAYING)) outputRouter.onPlayingChanged()
 
         Logger.d(TAG, "State: $oldState -> $newState (playWhenReady=$internalPlayWhenReady)")
 
@@ -1848,12 +1958,17 @@ internal class CrossfadeExoPlayerAdapter(
                     if (startPositionMs > 0) player.seekTo(startPositionMs)
                     cachedPosition = startPositionMs
 
-                    // Auto-play if requested
-                    if (shouldPlay) {
-                        requestAudioFocusInternal()
+                    // Auto-play if requested; during a call (focus refused) the track loads paused
+                    val blockedByCall = shouldPlay && !requestAudioFocusInternal() && isInCall()
+                    if (shouldPlay && !blockedByCall) {
                         player.play()
                         transitionToState(InternalState.PLAYING)
+                        retryAudioFocusWhilePlaying()
                     } else {
+                        if (blockedByCall) {
+                            Logger.w(TAG, "Auto-play: refused audio focus during a call, loaded paused")
+                            internalPlayWhenReady = false
+                        }
                         player.pause()
                         transitionToState(InternalState.READY)
                     }
@@ -2268,6 +2383,7 @@ internal class CrossfadeExoPlayerAdapter(
         val shouldCrossfade =
             crossfadeEnabled &&
                 !crossfadeSuppressed &&
+                !crossfadeHeldBySleepTimer &&
                 // Repeat One loops this track through the branch below instead of fading into the next.
                 internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE &&
                 hasNextMediaItem() &&
@@ -3109,6 +3225,9 @@ internal class CrossfadeExoPlayerAdapter(
     companion object {
         private const val CAR_MODE_BUFFER_MS = 20 * 60 * 1000
         private const val CAR_MODE_BUFFER_BYTES = 48 * 1024 * 1024
+        /** How often, and how long apart, a start without focus asks for it again. */
+        private const val FOCUS_RETRY_ATTEMPTS = 5
+        private const val FOCUS_RETRY_DELAY_MS = 1_000L
 
         /** Floor for the shortest track worth crossfading, in ms. */
         private const val MIN_CROSSFADE_TRACK_MS = 20_000L
@@ -3255,6 +3374,7 @@ internal class CrossfadeExoPlayerAdapter(
                                 // eat into the audible crossfade window.
                                 if (crossfadeEnabled &&
                                     !crossfadeSuppressed &&
+                                    !crossfadeHeldBySleepTimer &&
                                     internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE &&
                                     !isCrossfading &&
                                     player.isPlaying &&

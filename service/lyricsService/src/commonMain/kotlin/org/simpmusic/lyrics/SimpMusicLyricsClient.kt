@@ -6,6 +6,7 @@ import com.maxrave.logger.Logger
 import io.ktor.client.call.body
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.isSuccess
 import org.simpmusic.lyrics.am.AMAlbumResource
 import org.simpmusic.lyrics.am.AMApiException
 import org.simpmusic.lyrics.am.AMItem
@@ -15,6 +16,8 @@ import org.simpmusic.lyrics.am.parseAMHlsVariants
 import org.simpmusic.lyrics.am.pickAMRendition
 import org.simpmusic.lyrics.am.AMArtistResource
 import org.simpmusic.lyrics.am.AMSearchResponse
+import org.simpmusic.lyrics.models.request.AudioAnalysisBody
+import org.simpmusic.lyrics.models.request.DeleteBody
 import org.simpmusic.lyrics.models.request.LyricsBody
 import org.simpmusic.lyrics.models.request.TranslatedLyricsBody
 import org.simpmusic.lyrics.models.response.BaseResponse
@@ -47,6 +50,7 @@ class SimpMusicLyricsClient {
 
     private val hmacService = Hmac("HmacSHA256", "simpmusic-lyrics")
     private val lyricsService = SimpMusicLyrics()
+    private val sourceSearch = LyricsSourceSearch(lyricsService)
     private var insertingLyrics: Pair<String?, Boolean> = (null to false)
     private val isInsertingLyrics: Boolean
         get() = insertingLyrics.second
@@ -105,6 +109,16 @@ class SimpMusicLyricsClient {
             lyricsService.insertTranslatedLyrics(translatedLyricsBody, hmacTimestamp).bodyOrThrow<TranslatedLyricsResponse>()
         }
 
+    /** One song's audio analysis; the server merges it into what it holds and answers nothing else. */
+    suspend fun insertAudioAnalysis(audioAnalysisBody: AudioAnalysisBody): Result<Unit> =
+        runCatching {
+            val hmacTimestamp = hmacService.getMacTimestampPair(HmacUri.AUDIO_ANALYSIS_HMAC_URI)
+            val response = lyricsService.insertAudioAnalysis(audioAnalysisBody, hmacTimestamp)
+            if (!response.status.isSuccess()) {
+                throw SimpMusicLyricsApiException(response.status.value, "Audio analysis refused with HTTP ${response.status.value}")
+            }
+        }
+
     suspend fun voteLyrics(
         lyricsId: String,
         upvote: Boolean,
@@ -129,6 +143,26 @@ class SimpMusicLyricsClient {
             lyricsService.voteTranslatedLyrics(translatedLyricsId, upvote, hmacTimestamp).bodyOrThrow<TranslatedLyricsResponse>()
         }
 
+    /** Deletes lyrics [id] contributed under [contributorEmail]; the server answers 403 when they are someone else's. */
+    suspend fun deleteLyrics(
+        id: String,
+        contributorEmail: String,
+    ): Result<LyricsResponse> =
+        runCatching {
+            val hmacTimestamp = hmacService.getMacTimestampPair(HmacUri.BASE_HMAC_URI)
+            lyricsService.deleteLyrics(DeleteBody(id, contributorEmail), hmacTimestamp).bodyOrThrow<LyricsResponse>()
+        }
+
+    /** Deletes translation [id] contributed under [contributorEmail]; the server answers 403 when it is someone else's. */
+    suspend fun deleteTranslatedLyrics(
+        id: String,
+        contributorEmail: String,
+    ): Result<TranslatedLyricsResponse> =
+        runCatching {
+            val hmacTimestamp = hmacService.getMacTimestampPair(HmacUri.TRANSLATED_HMAC_URI)
+            lyricsService.deleteTranslatedLyrics(DeleteBody(id, contributorEmail), hmacTimestamp).bodyOrThrow<TranslatedLyricsResponse>()
+        }
+
     suspend fun searchLrclibLyrics(
         q_track: String,
         q_artist: String,
@@ -141,7 +175,7 @@ class SimpMusicLyricsClient {
                     q_artist = q_artist,
                 ).body<List<LrclibObject>>()
         val lrclibObject: LrclibObject? = bestLrclibMatch(rs, q_track, q_artist, duration)
-        lrclibObject?.let { parseLrclibLyrics(it) }
+        lrclibObject?.let { record -> parseLrclibLyrics(record)?.copy(id = record.id.toString()) }
     }
 
     /** KuGou's public lyric endpoints, line-synced. Null when no song of this title and length is there. */
@@ -221,6 +255,15 @@ class SimpMusicLyricsClient {
                 ).body<BetterLyricsResponse>()
         rs.ttml
     }
+
+    suspend fun findLrcRedLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.lrcRed(search) }
+
+    suspend fun findKuGouLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.kuGou(search) }
+
+    suspend fun findNetEaseLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.netEase(search) }
+
+    /** Every close LRCLIB record, for the user to choose from; [searchLrclibLyrics] picks one by itself. */
+    suspend fun findLrclibLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.lrclib(search) }
 
     suspend fun searchAMArtist(
         name: String,

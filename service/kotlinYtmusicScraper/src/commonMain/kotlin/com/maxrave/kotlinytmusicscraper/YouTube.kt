@@ -2,9 +2,12 @@ package com.maxrave.kotlinytmusicscraper
 
 import com.eygraber.uri.toKmpUri
 import com.maxrave.common.ITAG
+import com.maxrave.domain.data.model.radiobuilder.RadioBuilder
+import com.maxrave.domain.data.model.radiobuilder.RadioSeed
 import com.maxrave.kotlinytmusicscraper.YouTube.Companion.DEFAULT_VISITOR_DATA
 import com.maxrave.kotlinytmusicscraper.extension.toListFormat
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
+import com.maxrave.kotlinytmusicscraper.extractor.audioTrackRank
 import com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf
 import com.maxrave.kotlinytmusicscraper.extractor.orderByAudioTrack
 import com.maxrave.kotlinytmusicscraper.models.AccountInfo
@@ -79,6 +82,7 @@ import com.maxrave.kotlinytmusicscraper.pages.NextPage
 import com.maxrave.kotlinytmusicscraper.pages.NextResult
 import com.maxrave.kotlinytmusicscraper.pages.PlaylistContinuationPage
 import com.maxrave.kotlinytmusicscraper.pages.PlaylistPage
+import com.maxrave.kotlinytmusicscraper.pages.RadioBuilderParser
 import com.maxrave.kotlinytmusicscraper.pages.RelatedPage
 import com.maxrave.kotlinytmusicscraper.pages.SearchPage
 import com.maxrave.kotlinytmusicscraper.pages.SearchResult
@@ -101,8 +105,12 @@ import io.ktor.client.engine.http
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.URLBuilder
 import io.ktor.http.parseQueryString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -130,8 +138,17 @@ import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
+import kotlin.time.ComparableTimeMark
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeSource
 
 private const val TAG = "YouTubeScraper"
+
+// The tag Android's Extractor logs under, so a tier reads the same on every platform.
+private const val EXTRACTOR_TAG = "Extractor"
+
+/** How long the account's own links are left alone once YouTube has refused them. */
+private val WEB_REMIX_REST = 30.minutes
 
 /**
  * Special thanks to [z-huang/InnerTune](https://github.com/z-huang/InnerTune)
@@ -185,6 +202,7 @@ class YouTube {
     var cookie: String?
         get() = ytMusic.cookie
         set(value) {
+            if (value != ytMusic.cookie) webRemixRefused = null
             ytMusic.cookie = value
         }
 
@@ -913,6 +931,11 @@ class YouTube {
             ytMusic.checkForFdroidUpdate().body<FdroidResponse>()
         }
 
+    suspend fun getAiArtistBlocklist(): Result<String> =
+        runCatching {
+            ytMusic.aiArtistBlocklist().bodyAsText()
+        }
+
     /**
      * SHA-256 of our release signing certificates: F-Droid ships the APK we sign, so it pins our keys.
      * The field is either one inline value or a YAML list (`- <hex>` per line), e.g. after a key rotation.
@@ -1295,6 +1318,89 @@ class YouTube {
             CommentsPageParser.parseCreated(ytMusic.createCommentReply(createReplyParams, text).body<CommentsResponse>())
         }
 
+    /**
+     * YouTube Music's radio builder page. The tuning page and the region's artists come from
+     * ANDROID_MUSIC signed out, since that client refuses the web cookie with HTTP 400. Signed in, the
+     * artists are the account's own instead, read off the taste builder (`FEmusic_tastebuilder` on
+     * WEB_REMIX); the region's list stays only when that comes back empty.
+     */
+    suspend fun radioBuilder(): Result<RadioBuilder> =
+        runCatching {
+            val page =
+                RadioBuilderParser.parse(
+                    Json.parseToJsonElement(ytMusic.radioBuilder(YouTubeClient.ANDROID_MUSIC, setLogin = false).bodyAsText()),
+                ) ?: error("No radio builder in the response")
+            // The signed-out seeds are the region's popular artists; a signed-in user gets their own
+            // from the taste builder, which takes the web cookie.
+            val tasteLists =
+                if (ytMusic.cookie.isNullOrEmpty()) {
+                    emptyList()
+                } else {
+                    runCatching {
+                        RadioBuilderParser.parseTasteArtists(
+                            Json.parseToJsonElement(
+                                ytMusic.browse(WEB_REMIX, browseId = "FEmusic_tastebuilder", setLogin = true).bodyAsText(),
+                            ),
+                        )
+                    }.onFailure { Logger.w(TAG, "Radio builder taste builder failed: ${it.message}") }
+                        .getOrDefault(emptyList())
+                }
+            // The taste builder pads the account's own lists with lists headed by the very region list
+            // the signed-out page gives (all 100 of them on the owner's account, from the 22nd list
+            // on). Those lists go whole. The account's own show their first artist, as the web page
+            // does, and the rest come in once it is picked, minus any region artist among them.
+            val regional = page.seeds.mapTo(HashSet()) { it.token.removeSuffix("z") }
+            val ownLists = tasteLists.filterNot { it.first().token.removeSuffix("z") in regional }
+            val heads = ownLists.map { it.first() }.distinctBy { it.token }
+            val related =
+                ownLists.associate { list ->
+                    list.first().token to list.drop(1).filterNot { it.token.removeSuffix("z") in regional }
+                }
+            Logger.i(
+                TAG,
+                "Radio builder: ${page.seeds.size} signed-out seeds, ${tasteLists.size} taste builder lists, " +
+                    "${heads.size} of them the account's own with ${related.values.sumOf { it.size }} related artists",
+            )
+            if (heads.isEmpty()) page else page.copy(seeds = heads, related = related)
+        }
+
+    /**
+     * Genres for the radio builder, read off the chips above the radios of [videoIds] (one `/next` each,
+     * at once), in the order they first appear. A song whose radio fails just adds none.
+     */
+    suspend fun radioGenres(videoIds: List<String>): List<RadioSeed> =
+        coroutineScope {
+            videoIds
+                .map { videoId ->
+                    async {
+                        runCatching {
+                            RadioBuilderParser.parseGenreChips(
+                                Json.parseToJsonElement(
+                                    ytMusic.next(WEB_REMIX, videoId, "RDAMVM$videoId", null, null, null).bodyAsText(),
+                                ),
+                            )
+                        }.onFailure { Logger.w(TAG, "Radio genres for a song failed: ${it.message}") }
+                            .getOrDefault(emptyList())
+                    }
+                }.awaitAll()
+                .flatten()
+                .distinctBy { it.token }
+        }
+
+    /**
+     * The genre chips YouTube puts above [videoId]'s radio, for one song. Unlike [radioGenres] a
+     * failed request is a failure, not an empty list, so a lost connection is not stored as
+     * "this song has no genre".
+     */
+    suspend fun songGenres(videoId: String): Result<List<RadioSeed>> =
+        runCatching {
+            RadioBuilderParser.parseGenreChips(
+                Json.parseToJsonElement(
+                    ytMusic.next(WEB_REMIX, videoId, "RDAMVM$videoId", null, null, null).bodyAsText(),
+                ),
+            )
+        }
+
     /** Like, dislike, or undo either: [action] is the token the comment's toolbar carries for it. */
     suspend fun performCommentAction(action: String): Result<Unit> =
         runCatching {
@@ -1539,6 +1645,175 @@ class YouTube {
                 ),
         )
 
+    /**
+     * Android's `Extractor.newPipePlayer` and the checks around it, tier for tier, where PipePipe and
+     * BravePipe (JVM libraries) cannot run: PipePipe with challenges solved on the device, PipePipe with
+     * challenges solved at api.pipepipe.dev, then BravePipe. Whichever tier answers, one random link
+     * must then not be refused, as [newPipePlayer] requires; links are ordered by audio track the same
+     * way ([orderByAudioTrack]).
+     */
+    private suspend fun nativeStreams(
+        videoId: String,
+        cpn: String,
+        preferredAudioLanguage: String?,
+    ): Triple<String?, PlayerResponse, MediaType> {
+        val answer =
+            pipePipeTier(videoId, cpn, NativeCipher.LOCAL)
+                ?: pipePipeTier(videoId, cpn, NativeCipher.API)
+                ?: braveTier(videoId, cpn)
+                ?: throw RuntimeException("No URL found")
+        val thumb = answer.videoDetails?.thumbnail?.thumbnails?.firstOrNull()
+        val type = if (thumb != null && thumb.width == thumb.height) MediaType.Song else MediaType.Video
+        // A live broadcast plays from its HLS playlist: no fixed-length links to order or check.
+        if (answer.videoDetails?.isLive == true) return Triple(cpn, answer, type)
+        val data = answer.streamingData ?: throw RuntimeException("No URL found")
+        val ordered =
+            answer.copy(
+                streamingData =
+                    data.copy(
+                        adaptiveFormats =
+                            data.adaptiveFormats.sortedBy { format ->
+                                format.url?.let { audioTrackRank(it, preferredAudioLanguage) } ?: Int.MAX_VALUE
+                            },
+                    ),
+            )
+        val links =
+            ordered.streamingData
+                ?.let { it.adaptiveFormats + it.formats.orEmpty() }
+                .orEmpty()
+                .mapNotNull { it.url }
+        val randomUrl = links.randomOrNull() ?: throw RuntimeException("No URL found")
+        if (ytMusic.is403Url(randomUrl)) {
+            // Fork: one refused link used to fail the song outright. BravePipe asks YouTube afresh and
+            // without the account, so it is worth one try before giving up.
+            Logger.i(EXTRACTOR_TAG, "$videoId: a link was refused, asking BravePipe")
+            val brave = braveTier(videoId, cpn)?.takeIf { it.streamingData != null } ?: throw RuntimeException("No URL found")
+            return Triple(cpn, brave, type)
+        }
+        return Triple(cpn, ordered, type)
+    }
+
+    /** Until when the account's own links are skipped, after both ways of decoding them were refused. */
+    private var webRemixRefused: ComparableTimeMark? = null
+
+    /**
+     * One PipePipe extraction (`YoutubeStreamExtractor.onFetchPage` + `extractDirectFormats`): its
+     * VISIONOS player, the WEB_REMIX supplement scanned first so its itags win, then the checks
+     * `Extractor.pipePipeStreams` makes: the audio and video itags the app plays must be there, and a
+     * HEAD on one of those links must answer 2xx. A rejected link from the device tier makes the
+     * Faraday table refresh, as only that table can go stale. Null hands over to the next tier.
+     */
+    private suspend fun pipePipeTier(
+        videoId: String,
+        cpn: String,
+        cipher: NativeCipher,
+    ): PlayerResponse? {
+        val tier = if (cipher == NativeCipher.LOCAL) "local" else "pipepipe.dev"
+        return try {
+            val visionOs = visionOsResponse(VisionOsShape.PIPEPIPE, videoId, cpn)
+            if (visionOs.videoDetails?.isLive == true) {
+                ExtractSource.record(videoId, "PipePipe · $tier · live")
+                return visionOs
+            }
+            val asked =
+                if (webRemixRefused?.hasPassedNow() == false) {
+                    WebRemixFormats(emptyList(), null)
+                } else {
+                    webRemixFormats(ytMusic, videoId, cipher) ?: throw RuntimeException("WEB_REMIX links could not be decoded")
+                }
+            // Fork: the account's links come first and so are the ones played, but the check below picks
+            // any link, the anonymous ones included, and so passed songs whose own link YouTube refuses.
+            val accountLink = asked.formats.firstOrNull { it.itag in ITAG.AUDIO && it.url != null }?.url
+            val accountStatus = accountLink?.let { ytMusic.headStatus(it) }
+            // No answer at all is the network, not a refusal.
+            if (accountLink != null && accountStatus == null) return null
+            val refused = accountStatus != null && accountStatus !in 200..299
+            if (refused && cipher == NativeCipher.LOCAL) {
+                // Perhaps only the device's table is stale: the next tier decodes the same links elsewhere.
+                Logger.i(EXTRACTOR_TAG, "$videoId: account link answered $accountStatus, decoding again")
+                invalidateLocalCipher()
+                return null
+            }
+            if (refused) {
+                Logger.i(EXTRACTOR_TAG, "$videoId: account links refused ($accountStatus), using anonymous ones for a while")
+                webRemixRefused = TimeSource.Monotonic.markNow() + WEB_REMIX_REST
+            }
+            val remix = if (refused) WebRemixFormats(emptyList(), null) else asked
+            val data = visionOs.streamingData ?: throw RuntimeException("YouTube streaming data is missing")
+            val merged = visionOs.copy(streamingData = data.copy(adaptiveFormats = remix.formats + data.adaptiveFormats))
+            val links = merged.streamingData?.adaptiveFormats.orEmpty().mapNotNull { f -> f.url?.let { f.itag to it } }
+            val itags = links.map { it.first }
+            if (!(itags.any { it in ITAG.AUDIO } && itags.any { it in ITAG.VIDEO })) {
+                Logger.d(EXTRACTOR_TAG, "PipePipe[$tier] missing required itags for $videoId (got=$itags)")
+                return null
+            }
+            val candidate = links.filter { it.first in ITAG.AUDIO + ITAG.VIDEO }.randomOrNull()
+            if (candidate == null || ytMusic.headStatus(candidate.second)?.let { it in 200..299 } != true) {
+                Logger.d(EXTRACTOR_TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
+                if (cipher == NativeCipher.LOCAL) invalidateLocalCipher()
+                return null
+            }
+            val label = if (cipher == NativeCipher.LOCAL) remix.decodedBy ?: "local" else "pipepipe.dev"
+            ExtractSource.record(videoId, "PipePipe · $label")
+            Logger.d(EXTRACTOR_TAG, "extract source=PipePipe[$tier] itags=$itags for $videoId")
+            merged
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            Logger.w(EXTRACTOR_TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
+            null
+        }
+    }
+
+    /** BravePipe's extraction (`YoutubeStreamExtractor.onFetchPage`): its VISIONOS player alone. */
+    private suspend fun braveTier(
+        videoId: String,
+        cpn: String,
+    ): PlayerResponse? =
+        try {
+            visionOsResponse(VisionOsShape.BRAVEPIPE, videoId, cpn).also { response ->
+                val live = response.videoDetails?.isLive == true
+                ExtractSource.record(videoId, if (live) "BravePipe · live" else "BravePipe")
+                Logger.d(
+                    EXTRACTOR_TAG,
+                    "extract source=BravePipe itags=${response.streamingData?.adaptiveFormats.orEmpty().map { it.itag }} for $videoId",
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            Logger.w(EXTRACTOR_TAG, "BravePipe extractor failed for $videoId: ${e.message}")
+            null
+        }
+
+    /**
+     * A VISIONOS player response for [shape], refused unless playable (`checkPlayabilityStatus`),
+     * with the request's cpn appended to every direct link, as `createDirectItag` and
+     * `buildAndAddItagInfoToList` do. Their s/n decoding has nothing to do here: VISIONOS links carry
+     * neither (measured 2026-12-16).
+     */
+    private suspend fun visionOsResponse(
+        shape: VisionOsShape,
+        videoId: String,
+        cpn: String,
+    ): PlayerResponse {
+        val response = ytMusic.nativePlayer(shape, videoId, cpn).body<PlayerResponse>()
+        check(response.playabilityStatus.status == "OK") {
+            response.playabilityStatus.reason ?: "VISIONOS player response is not valid"
+        }
+        return response.copy(
+            streamingData =
+                response.streamingData?.let { data ->
+                    data.copy(
+                        adaptiveFormats =
+                            data.adaptiveFormats.map { format ->
+                                format.url?.let { format.copy(url = "$it&cpn=$cpn") } ?: format
+                            },
+                    )
+                },
+        )
+    }
+
     @OptIn(ExperimentalTime::class)
     suspend fun player(
         videoId: String,
@@ -1557,6 +1832,8 @@ class YouTube {
                             ),
                         ]
                     }.joinToString("")
+
+            if (playsNatively) return@runCatching nativeStreams(videoId, cpn, preferredAudioLanguage)
 
             var decodedSigResponse: PlayerResponse? = null
             val tempRes =
@@ -2077,18 +2354,20 @@ class YouTube {
     /**
      * The transcript of [videoId] plus its translation into [preferLang]. [trackId] is a track's
      * `vssId` picked by the user; when it is null or no longer listed, the track is chosen by
-     * [pickCaptionTrack].
+     * [pickCaptionTrack]. One YouTube generated itself (`kind` "asr") is then taken only with
+     * [allowAutoGenerated]; without either, this fails as for a video with no transcript.
      */
     suspend fun getYouTubeCaption(
         videoId: String,
         preferLang: String,
+        allowAutoGenerated: Boolean = false,
         trackId: String? = null,
     ) = runCatching {
         val tracks = getYouTubeCaptionTracks(videoId).getOrThrow()
         val track =
             tracks.firstOrNull { trackId != null && it.vssId == trackId }
-                ?: pickCaptionTrack(tracks)
-                ?: throw IllegalStateException("No captions")
+                ?: pickCaptionTrack(tracks)?.takeIf { allowAutoGenerated || it.kind != "asr" }
+                ?: throw IllegalStateException("No transcript for $videoId")
         val baseUrl = track.baseUrl?.replace("&fmt=srv3", "") ?: ""
         val baseCaption =
             ytMusic
