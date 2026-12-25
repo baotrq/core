@@ -33,24 +33,32 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.compose.LocalPlatformContext
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.maxrave.common.Config.MUSIC_VIDEO_PLAYER
 import com.maxrave.domain.data.model.metadata.Lyrics
 import com.maxrave.domain.data.model.streams.TimeLine
 import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
+import com.simpmusic.media_jvm.mpv.MpvMusicVideoPlayer
 import com.simpmusic.media_jvm.mpv.MpvPlayer
 import com.simpmusic.media_jvm.mpv.MpvPlayerAdapter
 import com.simpmusic.media_jvm.mpv.MpvVideoFrameSource
+import com.simpmusic.media_jvm.mpv.sampleFrame
+import com.simpmusic.media_jvm.mpv.videoTargetSize
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
+import java.awt.image.BufferedImage
+import java.awt.image.DataBufferInt
 
 @Composable
 fun MediaPlayerViewWithUrl(
@@ -129,18 +137,30 @@ fun MediaPlayerViewWithUrl(
  * participates in normal Compose rendering, and any number of screens can collect the same
  * source at once.
  *
- * The box reports its size to the source, so mpv scales frames to exactly this box — letterboxing
- * them by default, or cropping them to cover it when the caller asked for that (see
- * `MpvPlayer.setPanscan`). Either way the fit is decided before Compose sees the pixels, so
- * [ContentScale.Fit] only matters in the moment after a resize while the next correctly-sized
- * frame is still being rendered.
+ * The box asks the source for frames of its own size, so mpv scales them to exactly this box —
+ * letterboxing them by default, or cropping them to cover it when the caller asked for that (see
+ * `MpvPlayer.setPanscan`). With [shapedToVideo] it asks for the video's own shape instead, large enough
+ * to cover the box ([cover]) or to fit inside it, and Compose fits or crops: one source can then feed
+ * views of different shapes at once.
  */
 @Composable
 private fun MpvVideoFrames(
     source: MpvVideoFrameSource,
     modifier: Modifier = Modifier,
     onFirstFrame: () -> Unit = {},
+    shapedToVideo: Boolean = false,
+    cover: Boolean = false,
 ) {
+    var box by remember { mutableStateOf(IntSize.Zero) }
+    val ratio = if (shapedToVideo) source.aspectRatio.collectAsState().value else null
+    val owner = remember(source) { Any() }
+    LaunchedEffect(source, box, ratio, cover) {
+        val (width, height) = videoTargetSize(box.width, box.height, ratio, cover)
+        source.requestSize(owner, width, height)
+    }
+    DisposableEffect(source) {
+        onDispose { source.releaseSize(owner) }
+    }
     var frame by remember(source) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(source) {
         withContext(Dispatchers.Default) {
@@ -160,7 +180,7 @@ private fun MpvVideoFrames(
     Box(
         modifier
             .background(Color.Black)
-            .onSizeChanged { source.setTargetSize(it.width, it.height) },
+            .onSizeChanged { box = it },
         contentAlignment = Alignment.Center,
     ) {
         frame?.let {
@@ -168,7 +188,7 @@ private fun MpvVideoFrames(
                 bitmap = it,
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit,
+                contentScale = if (cover) ContentScale.Crop else ContentScale.Fit,
             )
         }
     }
@@ -176,15 +196,54 @@ private fun MpvVideoFrames(
 
 private val RICH_SYNC_TIMESTAMP_REGEX = Regex("""<\d{2}:\d{2}\.\d{2,3}>\s*""")
 
+// The pictures of the player named: the song's own video, or the music video running beside it.
+@Composable
+private fun rememberVideoFrames(playerName: String): MpvVideoFrameSource? {
+    val music: MpvMusicVideoPlayer = koinInject()
+    val player: MpvPlayerAdapter = koinInject()
+    val frames = if (playerName == MUSIC_VIDEO_PLAYER) music.videoFrames else player.currentVideoFrames
+    return frames.collectAsState().value
+}
+
 /**
- * Display aspect ratio of the video the main player is showing, or null while it has none.
- * Follows the adapter's current handle, so a track change or crossfade re-points it by itself.
+ * Display aspect ratio of the video that player is showing, or null while it has none.
+ * Follows the current handle, so a track change or crossfade re-points it by itself.
  */
 @Composable
-fun rememberVideoAspectRatioJvm(): Float? {
-    val player: MpvPlayerAdapter = koinInject<MpvPlayerAdapter>()
-    val source = player.currentVideoFrames.collectAsState().value ?: return null
+fun rememberVideoAspectRatioJvm(playerName: String): Float? {
+    val source = rememberVideoFrames(playerName) ?: return null
     return source.aspectRatio.collectAsState().value
+}
+
+// What a sample for [onFrame] is, and how often one is taken: as on Android (media3-ui's VideoFrames).
+private const val SAMPLE_WIDTH = 96
+private const val SAMPLE_HEIGHT = 108
+private const val SAMPLE_EVERY_MS = 300L
+
+// A small ARGB copy of the picture a few times a second, only while it keeps changing.
+@Composable
+private fun SampleFrames(
+    source: MpvVideoFrameSource,
+    onFrame: (pixels: IntArray, width: Int, height: Int) -> Unit,
+) {
+    val currentOnFrame by rememberUpdatedState(onFrame)
+    LaunchedEffect(source) {
+        var last: BufferedImage? = null
+        while (true) {
+            val image = source.frames.value
+            if (image != null && image !== last) {
+                last = image
+                val pixels =
+                    withContext(Dispatchers.Default) {
+                        val data = (image.raster.dataBuffer as DataBufferInt).data
+                        sampleFrame(data, image.width, image.height, SAMPLE_WIDTH, SAMPLE_HEIGHT)
+                            .also { for (i in it.indices) it[i] = it[i] or (0xFF shl 24) }
+                    }
+                currentOnFrame(pixels, SAMPLE_WIDTH, SAMPLE_HEIGHT)
+            }
+            delay(SAMPLE_EVERY_MS)
+        }
+    }
 }
 
 @Composable
@@ -198,18 +257,20 @@ fun MediaPlayerViewWithSubtitleJvm(
     translatedLyricsData: Lyrics?,
     mainTextStyle: TextStyle,
     translatedTextStyle: TextStyle,
+    cropToFill: Boolean = false,
+    onFrame: ((pixels: IntArray, width: Int, height: Int) -> Unit)? = null,
     mediaPlayerHandler: MediaPlayerHandler = koinInject(),
 ) {
-    val player: MpvPlayerAdapter = koinInject<MpvPlayerAdapter>()
 
     // Subtitles over the video are lyrics like any other, so they take the same audio-delay
     // correction the lyrics sheet does.
     val lyricsOffsetMs by koinInject<DataStoreManager>().lyricsOffsetMs.collectAsState(0)
 
     val state by mediaPlayerHandler.nowPlayingState.collectAsState()
-    val videoFrames by player.currentVideoFrames.collectAsState()
+    val videoFrames = rememberVideoFrames(playerName)
 
-    val showArtwork = videoFrames == null
+    // A music video is only asked for once it has a picture; the song's cover never stands in for it.
+    val showArtwork = videoFrames == null && playerName != MUSIC_VIDEO_PLAYER
 
     val artworkUri = state.songEntity?.thumbnails
 
@@ -288,7 +349,10 @@ fun MediaPlayerViewWithSubtitleJvm(
                 MpvVideoFrames(
                     source = source,
                     modifier = Modifier.fillMaxSize(),
+                    shapedToVideo = true,
+                    cover = cropToFill,
                 )
+                if (onFrame != null) SampleFrames(source, onFrame)
             }
         }
         if (lyricsData != null && shouldShowSubtitle) {

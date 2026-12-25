@@ -1,11 +1,13 @@
 package com.maxrave.domain.mediaservice.musicvideo
 
 import com.maxrave.domain.utils.isMusicVideoOf
+import com.maxrave.domain.utils.musicVideoRank
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.random.Random
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -98,5 +100,24 @@ class SongVideoMatchTest {
         assertFalse(isMusicVideoOf("Hymn For The Weekend (Official Lyric Video)", "Coldplay", "Hymn for the Weekend", "Coldplay"))
         assertFalse(isMusicVideoOf("Hymn For The Weekend (Official Audio)", "Coldplay", "Hymn for the Weekend", "Coldplay"))
         assertFalse(isMusicVideoOf("Nơi Này Có Anh | Lời Bài Hát", "Sơn Tùng M-TP", "Nơi này có anh", "Sơn Tùng M-TP"))
+    }
+
+    @Test
+    fun theRealVideoRanksFirst() {
+        fun best(
+            title: String,
+            artist: String,
+            seconds: Int?,
+            vararg videos: Pair<String, Int?>,
+        ) = videos.minByOrNull { musicVideoRank(it.first, artist, it.second, title, artist, seconds) }
+
+        // A TV performance under the bare title, listed above the video.
+        assertEquals(243, best("Viva La Vida", "Coldplay", 242, "Viva la Vida" to 257, "Viva La Vida" to 243)?.second)
+        // The real video is longer than the song; another clip about it is closer.
+        assertEquals("Counting Stars", best("Counting Stars", "OneRepublic", 257, "Counting Stars: Behind the Scenes" to 260, "Counting Stars" to 284)?.first)
+        // A few seconds do not outweigh the search's own order, nor does an unknown length.
+        assertEquals(261, best("Hymn for the Weekend", "Coldplay", 258, "Hymn for the Weekend (feat. Beyoncé)" to 261, "Hymn for the Weekend" to 259)?.second)
+        assertEquals(257, best("Viva La Vida", "Coldplay", null, "Viva la Vida" to 257, "Viva La Vida" to 243)?.second)
+        assertFalse(isMusicVideoOf("The Making of 'Counting Stars' | Vevo Footnotes", "OneRepublic", "Counting Stars", "OneRepublic"))
     }
 }

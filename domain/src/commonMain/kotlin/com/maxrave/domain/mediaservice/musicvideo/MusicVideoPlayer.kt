@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Plays a song's music video without sound, in step with the song. Bound on Android only so far; where it
+ * Plays a song's music video without sound, in step with the song. Bound on Android and Desktop; where it
  * is missing, a song simply has no video to show.
  */
 interface MusicVideoPlayer {

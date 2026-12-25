@@ -11,6 +11,7 @@ interface MusicVideoRepository {
         songId: String,
         title: String,
         artists: List<String>,
+        durationSeconds: Int?,
     ): String?
 
     /** Reads the video's captions against the song's own timed [lyrics]; null when that says nothing. */

@@ -27,6 +27,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -50,6 +51,9 @@ import java.util.concurrent.TimeUnit
  *
  * With none of proxy, Secure DNS or "Downloaded music only" set, [wrap] returns the URL untouched and
  * mpv connects directly, exactly as before.
+ *
+ * Chunked, asked for by the music video alone, always goes through here: what mpv asks for is fetched
+ * as consecutive closed ranges (see RelayChunks.kt).
  */
 internal object StreamRelay {
     private const val TAG = "StreamRelay"
@@ -79,19 +83,25 @@ internal object StreamRelay {
      * "Downloaded music only" counts as needed: the relay's client refuses the request, which is what
      * keeps a canvas from streaming then.
      */
-    fun wrap(url: String): String {
+    fun wrap(
+        url: String,
+        chunked: Boolean = false,
+    ): String {
         // Called from the player thread; a track loaded as the app starts waits for the saved settings.
         if (!AppNetwork.isLoaded) runBlocking { AppNetwork.awaitLoaded() }
         val settings = AppNetwork.current
-        if (settings.proxy == null && settings.dohUrl == null && !settings.offlineOnly) return url
+        if (!chunked && settings.proxy == null && settings.dohUrl == null && !settings.offlineOnly) return url
         if (!url.startsWith("https://") && !url.startsWith("http://")) return url
         val host = runCatching { URI(url).host }.getOrNull() ?: return url
         if (isLocalHost(host)) return url
         // Never the URL itself when the relay cannot start: that would go around the proxy, Secure
         // DNS or "Downloaded music only", which never fall back to a direct connection.
         val listening = ensureStarted() ?: return UNAVAILABLE
-        return link(listening, url)
+        return link(listening, url, chunked)
     }
+
+    /** A chunked link whatever the host, for the tests' own server. */
+    internal fun chunkedLink(url: String): String? = ensureStarted()?.let { link(it, url, chunked = true) }
 
     /** Refused at once (nothing listens on port 1), so the player reports an ordinary load error. */
     private const val UNAVAILABLE = "http://127.0.0.1:1/relay-unavailable"
@@ -99,7 +109,9 @@ internal object StreamRelay {
     private fun link(
         listening: Int,
         url: String,
-    ): String = "http://127.0.0.1:$listening/$token/s?u=" + URLEncoder.encode(url, Charsets.UTF_8)
+        chunked: Boolean = false,
+    ): String =
+        "http://127.0.0.1:$listening/$token/s?u=" + URLEncoder.encode(url, Charsets.UTF_8) + if (chunked) "&c=1" else ""
 
     @Synchronized
     private fun ensureStarted(): Int? {
@@ -136,17 +148,24 @@ internal object StreamRelay {
         val target =
             call.request.queryParameters["u"]?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
                 ?: return call.respond(HttpStatusCode.BadRequest)
-        val request =
+        val askedHeader = call.request.headers[HttpHeaders.Range]
+        val userAgent = call.request.headers[HttpHeaders.UserAgent]
+        // Null unless the answer is to be fetched piece by piece.
+        val asked = if (!head && call.request.queryParameters["c"] == "1") askedRange(askedHeader) else null
+
+        fun upstreamRequest(range: String?): Request =
             Request
                 .Builder()
                 .url(target)
                 .apply {
                     if (head) head() else get()
-                    call.request.headers[HttpHeaders.Range]?.let { header("Range", it) }
-                    call.request.headers[HttpHeaders.UserAgent]?.let { header("User-Agent", it) }
+                    range?.let { header("Range", it) }
+                    userAgent?.let { header("User-Agent", it) }
                     // The bytes go to mpv as they are; OkHttp must not unzip them on the way.
                     header("Accept-Encoding", "identity")
                 }.build()
+
+        val request = upstreamRequest(if (asked != null) chunkRange(asked.first, FIRST_CHUNK_BYTES, asked.last) else askedHeader)
         val response =
             try {
                 withContext(Dispatchers.IO) { client.newCall(request).execute() }
@@ -155,6 +174,12 @@ internal object StreamRelay {
                 return call.respond(HttpStatusCode.BadGateway)
             }
         response.use { upstream ->
+            val answered = if (asked != null && upstream.code == 206) contentRange(upstream.header("Content-Range")) else null
+            if (asked != null && answered != null && answered.first == asked.first) {
+                respondChunked(call, asked, total = answered.second, ranged = askedHeader != null, upstream, ::upstreamRequest)
+                return
+            }
+            // Anything else, an error's status included, goes to mpv as it came.
             PASSED_HEADERS.forEach { name -> upstream.header(name)?.let { call.response.header(name, it) } }
             val upstreamStatus = HttpStatusCode.fromValue(upstream.code)
             val upstreamType = upstream.header("Content-Type")?.let { runCatching { ContentType.parse(it) }.getOrNull() }
@@ -195,6 +220,63 @@ internal object StreamRelay {
                 },
             )
         }
+    }
+
+    /**
+     * Answers the whole of [asked] out of one closed range after another, [first] being the answer to
+     * the first of them. A failure part way ends the response short, and mpv asks again from there.
+     * A closed connection fails the write, which ends the fetching.
+     */
+    private suspend fun respondChunked(
+        call: ApplicationCall,
+        asked: AskedRange,
+        total: Long,
+        ranged: Boolean,
+        first: Response,
+        request: (String) -> Request,
+    ) {
+        val last = minOf(asked.last ?: Long.MAX_VALUE, total - 1)
+        val type = first.header("Content-Type")?.let { runCatching { ContentType.parse(it) }.getOrNull() }
+        call.response.header("Accept-Ranges", "bytes")
+        // No Range asked is answered as the whole file.
+        if (ranged) call.response.header("Content-Range", "bytes ${asked.first}-$last/$total")
+        call.respond(
+            object : OutgoingContent.WriteChannelContent() {
+                override val status = if (ranged) HttpStatusCode.PartialContent else HttpStatusCode.OK
+                override val contentType = type
+                override val contentLength = last - asked.first + 1
+
+                override suspend fun writeTo(channel: ByteWriteChannel) {
+                    val buffer = ByteArray(64 * 1024)
+                    var position = asked.first
+                    var size = FIRST_CHUNK_BYTES
+                    var chunk = first
+                    try {
+                        while (true) {
+                            val from = position
+                            val input = chunk.body.byteStream()
+                            while (position <= last) {
+                                val read = withContext(Dispatchers.IO) { input.read(buffer) }
+                                if (read < 0) break
+                                val wanted = minOf(read.toLong(), last - position + 1).toInt()
+                                channel.writeFully(buffer, 0, wanted)
+                                position += wanted
+                            }
+                            if (position > last) return
+                            if (position == from) throw IOException("upstream sent nothing")
+                            chunk.close()
+                            size = nextChunkSize(size)
+                            chunk = withContext(Dispatchers.IO) { client.newCall(request(chunkRange(position, size, last))).execute() }
+                            if (chunk.code != 206 || contentRange(chunk.header("Content-Range"))?.first != position) {
+                                throw IOException("upstream answered ${chunk.code} part way")
+                            }
+                        }
+                    } finally {
+                        chunk.close()
+                    }
+                }
+            },
+        )
     }
 
     private val PASSED_HEADERS = listOf("Content-Range", "Accept-Ranges", "Last-Modified", "ETag")

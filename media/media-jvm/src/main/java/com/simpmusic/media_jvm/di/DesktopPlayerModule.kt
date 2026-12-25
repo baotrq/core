@@ -2,10 +2,12 @@ package com.simpmusic.media_jvm.di
 
 import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
+import com.maxrave.domain.mediaservice.musicvideo.MusicVideoPlayer
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.notification.DesktopNotificationManager
 import com.maxrave.domain.repository.CacheRepository
 import com.simpmusic.media_jvm.download.DownloadUtils
+import com.simpmusic.media_jvm.mpv.MpvMusicVideoPlayer
 import com.simpmusic.media_jvm.mpv.MpvPlayerAdapter
 import com.simpmusic.media_jvm.notification.NucleusDesktopNotificationManager
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +42,20 @@ private val desktopPlayerModule =
         // ---- Active playback backend ----
         single<MediaPlayerInterface> {
             get<MpvPlayerAdapter>()
+        }
+
+        // Fork: the silent second player for a song's music video.
+        single<MpvMusicVideoPlayer> {
+            MpvMusicVideoPlayer(
+                scope = get(named(SERVICE_SCOPE)),
+                song = get(),
+                dataStoreManager = get(),
+                streamRepository = get(),
+            )
+        }
+
+        single<MusicVideoPlayer> {
+            get<MpvMusicVideoPlayer>()
         }
 
         single<CacheRepository> {

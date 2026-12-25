@@ -132,11 +132,38 @@ fun isMusicVideoOf(
     return plain.isNotEmpty() && " ${folded(videoTitle)} ".contains(" $plain ")
 }
 
-/** Whether a video says it is only the words or a still picture, unless the song itself is called that. */
+/**
+ * Orders the videos [isMusicVideoOf] accepts, lowest first; equals keep the search's own order. The song's
+ * bare title comes before a longer one. Then length, in steps of ten seconds: YouTube Music lists a TV
+ * performance under the bare title too, and a music video is often longer than its song, so length only
+ * settles what the title leaves open.
+ */
+fun musicVideoRank(
+    videoTitle: String,
+    videoArtist: String,
+    videoSeconds: Int?,
+    title: String,
+    artist: String,
+    songSeconds: Int?,
+): Int {
+    val artists = artistKeys(artist)
+    val bare = titleCores(videoTitle, artistKeys(videoArtist) + artists).intersect(titleCores(title, artists)).isNotEmpty()
+    val gap =
+        when {
+            songSeconds == null || songSeconds <= 0 -> 0
+            videoSeconds == null || videoSeconds <= 0 -> MAX_GAP_STEPS
+            else -> (abs(videoSeconds - songSeconds) / 10).coerceAtMost(MAX_GAP_STEPS)
+        }
+    return if (bare) gap else gap + MAX_GAP_STEPS + 1
+}
+
+private const val MAX_GAP_STEPS = 100
+
+/** Whether a video says it is only the words, a still picture or a clip about the video, unless the song itself is called that. */
 fun showsOnlyWords(
     videoTitle: String,
     songTitle: String,
 ): Boolean = (folded(videoTitle).split(' ') - folded(songTitle).split(' ').toSet()).any { it in NO_PICTURE_WORDS } || LYRIC_VIDEO_VI in folded(videoTitle)
 
-private val NO_PICTURE_WORDS = setOf("lyric", "lyrics", "lyrical", "letra", "audio", "karaoke")
+private val NO_PICTURE_WORDS = setOf("lyric", "lyrics", "lyrical", "letra", "audio", "karaoke", "making", "teaser", "trailer", "footnotes")
 private const val LYRIC_VIDEO_VI = "loi bai hat"

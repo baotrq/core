@@ -13,6 +13,7 @@ import com.maxrave.domain.repository.MusicVideoRepository
 import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.isMusicVideoOf
+import com.maxrave.domain.utils.musicVideoRank
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.Dispatchers
@@ -32,20 +33,32 @@ internal class MusicVideoRepositoryImpl(
         songId: String,
         title: String,
         artists: List<String>,
+        durationSeconds: Int?,
     ): String? {
         MusicVideoCounterparts.of(songId)?.let { return it }
         if (found.containsKey(songId)) return found[songId]
         if (title.isBlank() || artists.isEmpty()) return null
         val artist = artists.joinToString(", ")
-        val video =
-            search("$title $artist")
-                .firstOrNull { MusicVideoType.isOfficialVideo(it.videoType) && isMusicVideoOf(it.title, it.artists.orEmpty().joinToString(", ") { a -> a.name }, title, artist) }
-                ?.videoId
+        // YouTube answers a plain search differently each time, and may leave the real video out of it.
+        val video = pick("$title $artist official video", title, artist, durationSeconds) ?: pick("$title $artist", title, artist, durationSeconds)
         Logger.i(TAG, "Video of $songId: ${video ?: "none"}")
         found[songId] = video
         if (found.size > KEPT) found.remove(found.keys.first())
         return video
     }
+
+    private suspend fun pick(
+        query: String,
+        title: String,
+        artist: String,
+        durationSeconds: Int?,
+    ): String? =
+        search(query)
+            .filter { MusicVideoType.isOfficialVideo(it.videoType) && isMusicVideoOf(it.title, it.artistNames(), title, artist) }
+            .minByOrNull { musicVideoRank(it.title, it.artistNames(), it.durationSeconds, title, artist, durationSeconds) }
+            ?.videoId
+
+    private fun VideosResult.artistNames(): String = artists.orEmpty().joinToString(", ") { it.name }
 
     override suspend fun search(query: String): List<VideosResult> =
         withContext(Dispatchers.IO) {

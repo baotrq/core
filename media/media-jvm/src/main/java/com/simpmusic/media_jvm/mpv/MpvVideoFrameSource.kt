@@ -86,7 +86,7 @@ class MpvVideoFrameSource {
     @Volatile
     private var surface: Surface? = null
 
-    /** Latest size reported via [setTargetSize]; the render thread reallocates to match. */
+    /** Latest size reported via [requestSize]; the render thread reallocates to match. */
     @Volatile
     private var requestedWidth = 0
 
@@ -97,7 +97,7 @@ class MpvVideoFrameSource {
 
     /**
      * Latest finished video frame, already scaled and letterboxed by mpv to the size last given
-     * via [setTargetSize]. Every emission is a fresh snapshot that is never written to again, so
+     * via [requestSize]. Every emission is a fresh snapshot that is never written to again, so
      * consumers may convert or draw it on any thread without locking. Null until the first frame
      * arrives, and null again after [detach] so the UI can fall back to the artwork.
      */
@@ -108,7 +108,7 @@ class MpvVideoFrameSource {
     /**
      * Display aspect ratio of the video (mpv's `video-params/aspect`, non-square pixels already
      * accounted for), or null while mpv has no video params. The frames cannot tell you this: mpv
-     * letterboxes them to whatever [setTargetSize] last asked for, so the UI reads the shape here
+     * letterboxes them to whatever [requestSize] last asked for, so the UI reads the shape here
      * to size the box around the video instead of assuming 16:9.
      */
     val aspectRatio: StateFlow<Float?> = _aspectRatio.asStateFlow()
@@ -186,16 +186,35 @@ class MpvVideoFrameSource {
         val renderParams: Memory,
     )
 
+    private val requests = HashMap<Any, Pair<Int, Int>>()
+
     /**
-     * Report the size the video should be rendered at, in physical pixels. Replaces the Swing
-     * `componentResized` listener — Compose calls this from `onSizeChanged`. The render thread
-     * reallocates its target and repaints at the new size on the next wake-up.
+     * Asks for frames of this size, in physical pixels, on behalf of [owner]. Compose calls this from
+     * `onSizeChanged`. Several views can show one source (Desktop's panel and page while one turns into
+     * the other), so the largest request wins and each view fits or crops the frame it gets. The render
+     * thread reallocates its target and repaints at the new size on the next wake-up.
      */
-    fun setTargetSize(
+    fun requestSize(
+        owner: Any,
         width: Int,
         height: Int,
     ) {
         if (width <= 0 || height <= 0) return
+        synchronized(requests) {
+            requests[owner] = width to height
+            applyRequests()
+        }
+    }
+
+    /** With nobody left asking, the last size stays, so frames are still consumed. */
+    fun releaseSize(owner: Any) {
+        synchronized(requests) {
+            if (requests.remove(owner) != null) applyRequests()
+        }
+    }
+
+    private fun applyRequests() {
+        val (width, height) = largestSize(requests.values) ?: return
         if (width == requestedWidth && height == requestedHeight) return
         requestedWidth = width
         requestedHeight = height

@@ -20,7 +20,9 @@ import com.maxrave.domain.mediaservice.musicvideo.AudioMatcher
 import com.maxrave.domain.mediaservice.musicvideo.AudioPrints
 import com.maxrave.domain.mediaservice.musicvideo.MusicVideoPlayer
 import com.maxrave.domain.mediaservice.musicvideo.SongVideoMap
+import com.maxrave.domain.mediaservice.musicvideo.VideoFollow
 import com.maxrave.domain.mediaservice.musicvideo.audioPrintsOf
+import com.maxrave.domain.mediaservice.musicvideo.linkHasExpired
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
@@ -70,8 +72,7 @@ internal class MusicVideoPlayerImpl(
     private var timing: SongVideoMap? = null
     private var following: Job? = null
     private var retries = 0
-    private var seekStartedAt = 0L
-    private var seekLatencyMs = 600.0
+    private val follower = VideoFollow()
     private var speed = 1f
 
     // Logged once per video and timing: how closely the picture follows, which nothing else shows.
@@ -103,11 +104,7 @@ internal class MusicVideoPlayerImpl(
         object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState != Player.STATE_READY) return
-                if (seekStartedAt != 0L) {
-                    // How long a jump takes on this connection, so the next one aims that far ahead.
-                    seekLatencyMs = seekLatencyMs * 0.6 + (SystemClock.elapsedRealtime() - seekStartedAt) * 0.4
-                    seekStartedAt = 0L
-                }
+                follower.ready(SystemClock.elapsedRealtime())
                 retries = 0
                 _readyVideoId.value = videoId
             }
@@ -144,7 +141,7 @@ internal class MusicVideoPlayerImpl(
                 scope.launch(Dispatchers.Main) {
                     while (isActive) {
                         follow()
-                        delay(FOLLOW_EVERY_MS)
+                        delay(VideoFollow.FOLLOW_EVERY_MS)
                     }
                 }
         }
@@ -174,23 +171,18 @@ internal class MusicVideoPlayerImpl(
             ProgressiveMediaSource
                 .Factory(ResolvingDataSource.Factory(network) { spec -> spec.withUri(linkOf(id).toUri()) })
                 .createMediaSource(MediaItem.Builder().setMediaId(id).setUri("$SCHEME://$id").build())
-        seekStartedAt = SystemClock.elapsedRealtime()
+        follower.loading(SystemClock.elapsedRealtime())
         player.setMediaSource(source, (targetMs() ?: 0L).coerceAtLeast(0L))
         player.prepare()
     }
 
     // On the loading thread. Never logged: the link carries the listener's address.
     private fun linkOf(id: String): String =
-        links[id]?.takeIf { !it.hasExpired() }
+        links[id]?.takeIf { !linkHasExpired(it, System.currentTimeMillis()) }
             ?: runBlocking(Dispatchers.IO) {
                 streamRepository.getStream(dataStoreManager, id, isDownloading = false, isVideo = true).lastOrNull()
             }?.also { links[id] = it }
             ?: throw IOException("No video stream for $id")
-
-    private fun String.hasExpired(): Boolean {
-        val expires = EXPIRES.find(this)?.groupValues?.get(1)?.toLongOrNull() ?: return false
-        return expires * 1000 < System.currentTimeMillis() + 60_000
-    }
 
     private fun targetMs(): Long? {
         // Between two songs the player may already be on the next one while this still holds the last.
@@ -203,36 +195,27 @@ internal class MusicVideoPlayerImpl(
         val p = player
         val playing = song.isPlaying
         if (p.playWhenReady != playing) p.playWhenReady = playing
-        val songSpeed = song.playbackParameters.speed
-        val target = targetMs()
-        val duration = p.duration
-        // Past either end of the video, or with nothing to go by, it just plays on.
-        if (target == null || duration <= 0L || (timing != null && target !in 0..duration)) return setSpeed(songSpeed)
-        // With no timing a video shorter than the song starts over with it.
-        val wanted = if (timing == null) target % duration else target
-        val now = SystemClock.elapsedRealtime()
-        // Jumping again while it loads would throw away what is on its way.
-        if (p.playbackState == Player.STATE_BUFFERING) {
-            if (seekStartedAt != 0L && now - seekStartedAt > SEEK_GIVE_UP_MS) seekStartedAt = 0L
-            return
-        }
-        val drift = p.currentPosition - wanted
-        if (playing && abs(drift) < SETTLED_MS && settledFor != videoId) {
+        val step =
+            follower.step(
+                nowMs = SystemClock.elapsedRealtime(),
+                playing = playing,
+                songSpeed = song.playbackParameters.speed,
+                targetMs = targetMs(),
+                timed = timing != null,
+                durationMs = p.duration,
+                positionMs = p.currentPosition,
+                buffering = p.playbackState == Player.STATE_BUFFERING,
+            )
+        if (playing && step.inStep && settledFor != videoId) {
             settledFor = videoId
-            Logger.i(TAG, "$videoId in step at ${song.currentPosition} ms, off by $drift ms")
+            Logger.i(TAG, "$videoId in step at ${song.currentPosition} ms, off by ${step.driftMs} ms")
         }
-        if (abs(drift) > JUMP_AT_MS) {
-            val lead = if (playing) (seekLatencyMs * songSpeed).toLong().coerceIn(0L, MAX_LEAD_MS) else 0L
-            seekStartedAt = now
-            p.seekTo((wanted + lead).coerceAtMost(duration - 1L))
-            return setSpeed(songSpeed)
-        }
-        val nudge = if (!playing || abs(drift) < SETTLED_MS) 0f else (-drift / CATCH_UP_MS).coerceIn(-MAX_NUDGE, MAX_NUDGE)
-        setSpeed(songSpeed * (1f + nudge))
+        step.seekToMs?.let { p.seekTo(it) }
+        step.speed?.let(::setSpeed)
     }
 
     private fun setSpeed(value: Float) {
-        if (abs(value - speed) < 0.004f) return
+        if (abs(value - speed) < VideoFollow.SPEED_STEP) return
         speed = value
         player.setPlaybackSpeed(value)
     }
@@ -278,21 +261,8 @@ internal class MusicVideoPlayerImpl(
     private companion object {
         const val TAG = "MusicVideo"
         const val SCHEME = "simpmusic-video"
-        val EXPIRES = Regex("""[?&/]expire[=/](\d+)""")
 
         const val MAX_RETRIES = 3
-        const val FOLLOW_EVERY_MS = 250L
-
-        // Further off than this and the picture jumps to the song instead of catching up.
-        const val JUMP_AT_MS = 1_200L
-
-        // This close counts as in step; a gap of CATCH_UP_MS is closed at the full nudge's pace.
-        const val SETTLED_MS = 40L
-        const val CATCH_UP_MS = 2_500f
-        const val MAX_NUDGE = 0.12f
-
-        const val SEEK_GIVE_UP_MS = 9_000L
-        const val MAX_LEAD_MS = 3_000L
 
         // The start is quick and lines up any intro; the whole finds the cuts and skits further on.
         const val START_SECONDS = 60

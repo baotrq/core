@@ -201,12 +201,16 @@ class MpvPlayer private constructor(
          *   in milliseconds (10000 / 15000); mpv's equivalent is in seconds.
          * @param liveStream the handle will play a live broadcast's HLS playlist — see the
          *   `stream-lavf-o` option below for what that changes.
+         * @param silent no audio track is ever decoded or opened, for a picture that runs beside another
+         *   handle's sound. `ao-volume` is shared process-wide on Windows, so such a handle must not
+         *   have an audio output at all.
          * @return null if libmpv is unavailable or the handle could not be initialized.
          */
         fun create(
             audioOnly: Boolean = true,
             networkCacheSeconds: Int = 10,
             liveStream: Boolean = false,
+            silent: Boolean = false,
         ): MpvPlayer? {
             val lib = MpvLibrary.INSTANCE ?: return null
             val ctx = lib.mpv_create()
@@ -296,6 +300,8 @@ class MpvPlayer private constructor(
             if (com.sun.jna.Platform.isMac()) {
                 option("ao", "avfoundation,")
             }
+
+            if (silent) option("aid", "no")
 
             // VLC "--network-caching=10000" / ":network-caching=15000".
             option("cache", "yes")
@@ -630,6 +636,8 @@ class MpvPlayer private constructor(
         url: String,
         startPaused: Boolean,
         startMs: Long = 0L,
+        // Fetched through StreamRelay in closed ranges; see RelayChunks.kt.
+        chunked: Boolean = false,
     ) {
         if (isReleased) return
         playedSinceLoad = !startPaused
@@ -639,7 +647,7 @@ class MpvPlayer private constructor(
         if (startMs > 0) setPropertyString("start", (startMs / 1000.0).toString())
         // Every file mpv opens follows the app's network settings, the canvas included. A URL the
         // adapter already wrapped points at 127.0.0.1, which wrap leaves alone.
-        command("loadfile", StreamRelay.wrap(url), "replace")
+        command("loadfile", StreamRelay.wrap(url, chunked), "replace")
     }
 
     fun play() {
@@ -1297,6 +1305,12 @@ class MpvPlayer private constructor(
         // Writing the live phase first makes that rebuild start on it, before any audio refills.
         if (eightDInstalled && eightDOrbit != null && eightDFadeOutEffect == null) applyAudioFilters()
         setPropertyDouble("time-pos", timeMs / 1000.0)
+    }
+
+    /** Forgets the start position [loadFile] set, or `loop-file` would come back to it instead of to 0. */
+    fun clearStart() {
+        if (isReleased) return
+        setPropertyString("start", "none")
     }
 
     /** Current position in milliseconds, or 0. Mirrors `VlcPlayer.time`. */
