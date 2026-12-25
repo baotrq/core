@@ -85,13 +85,17 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import com.maxrave.common.Config.MUSIC_VIDEO_PLAYER
+import com.maxrave.domain.mediaservice.musicvideo.MusicVideoPlayer
 import com.maxrave.ktorext.network.applyAppNetwork
+import com.maxrave.media3.musicvideo.MusicVideoPlayerImpl
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import org.koin.android.ext.koin.androidApplication
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.loadKoinModules
 import org.koin.core.qualifier.named
+import org.koin.dsl.bind
 import org.koin.dsl.module
 import org.simpmusic.cast.initCast
 import org.simpmusic.cast.wrapWithCastPlayer
@@ -222,6 +226,28 @@ private val mediaServiceModule =
                 waveformReader = get(),
             )
         }
+
+        // The silent second player for a song's music video, and the views' way to it.
+        single {
+            MusicVideoPlayerImpl(
+                context = androidContext(),
+                song = get(),
+                network = provideHttpDataSourceFactory(androidContext()),
+                songAudio =
+                    provideResolvingDataSourceFactory(
+                        provideCacheDataSource(get(named(DOWNLOAD_CACHE)), get(named(PLAYER_CACHE)), androidContext()),
+                        get(named(DOWNLOAD_CACHE)),
+                        get(named(PLAYER_CACHE)),
+                        get(),
+                        get(),
+                        get(named(SERVICE_SCOPE)),
+                    ),
+                streamRepository = get(),
+                dataStoreManager = get(),
+                scope = get(named(SERVICE_SCOPE)),
+            )
+        } bind MusicVideoPlayer::class
+        single<Player>(qualifier = named(MUSIC_VIDEO_PLAYER)) { get<MusicVideoPlayerImpl>().player }
 
         // Local ↔ Cast receiver handoff. No-op when wrapWithCastPlayer returned the plain
         // ForwardingPlayer (FOSS build or no GMS on the device).

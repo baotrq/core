@@ -58,6 +58,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.compose.PlayerSurface
 import androidx.media3.ui.compose.SURFACE_TYPE_SURFACE_VIEW
+import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import androidx.media3.ui.compose.modifiers.resizeWithContentScale
 import androidx.media3.ui.compose.state.rememberPresentationState
 import coil3.compose.AsyncImage
@@ -90,6 +91,8 @@ fun MediaPlayerView(
     screenSize: ScreenSizeInfo,
     cropToBounds: Boolean = false,
     onFirstFrame: () -> Unit = {},
+    // In the page rather than on a surface of its own, so the page can fade, blur and copy it.
+    drawnInWindow: Boolean = false,
 ) {
     val canvasCache: SimpleCache = koinInject<SimpleCache>(named(Config.CANVAS_CACHE))
 
@@ -195,7 +198,7 @@ fun MediaPlayerView(
         Box(modifier = modifier.graphicsLayer { clip = true }) {
             PlayerSurface(
                 player = exoPlayer,
-                surfaceType = SURFACE_TYPE_SURFACE_VIEW,
+                surfaceType = if (drawnInWindow) SURFACE_TYPE_TEXTURE_VIEW else SURFACE_TYPE_SURFACE_VIEW,
                 modifier =
                     Modifier
                         .fillMaxSize()
@@ -214,7 +217,7 @@ fun MediaPlayerView(
         Box(modifier = modifier.graphicsLayer { clip = true }) {
             PlayerSurface(
                 player = exoPlayer,
-                surfaceType = SURFACE_TYPE_SURFACE_VIEW,
+                surfaceType = if (drawnInWindow) SURFACE_TYPE_TEXTURE_VIEW else SURFACE_TYPE_SURFACE_VIEW,
                 modifier =
                     Modifier
                         .fillMaxHeight()
@@ -262,6 +265,10 @@ fun MediaPlayerViewWithSubtitle(
     translatedTextStyle: TextStyle,
     // Fills the frame it is given and cuts what does not fit, its middle kept; false shows it whole.
     cropToFill: Boolean = false,
+    // Small copies of the picture on screen, for colouring what is around it; see SampleVideoFrames.
+    onFrame: ((pixels: IntArray, width: Int, height: Int) -> Unit)? = null,
+    // As for MediaPlayerView.
+    drawnInWindow: Boolean = false,
 ) {
     val player: Player = koinInject(named(playerName))
 
@@ -480,7 +487,7 @@ fun MediaPlayerViewWithSubtitle(
             } else {
                 PlayerSurface(
                     player = player,
-                    surfaceType = SURFACE_TYPE_SURFACE_VIEW,
+                    surfaceType = if (drawnInWindow) SURFACE_TYPE_TEXTURE_VIEW else SURFACE_TYPE_SURFACE_VIEW,
                     modifier =
                         if (cropToFill) {
                             Modifier
@@ -500,6 +507,8 @@ fun MediaPlayerViewWithSubtitle(
                             .align(Alignment.Center)
                         },
                 )
+
+                if (onFrame != null) SampleVideoFrames(player, activity.lifecycle, onFrame)
 
                 if (presentationState.coverSurface) {
                     if (cropToFill) {

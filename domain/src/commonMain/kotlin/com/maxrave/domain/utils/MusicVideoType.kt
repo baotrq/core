@@ -1,6 +1,7 @@
 package com.maxrave.domain.utils
 
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_ATV
+import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_OMV
 
 /**
  * YouTube says what a track actually is in exactly one place —
@@ -33,6 +34,9 @@ object MusicVideoType {
 
     /** True only when YouTube explicitly said this is the audio version. */
     fun isAudio(musicVideoType: String?): Boolean = normalize(musicVideoType) == MUSIC_VIDEO_TYPE_ATV
+
+    /** True only for the video the artist or label released, as against a fan's upload. */
+    fun isOfficialVideo(musicVideoType: String?): Boolean = musicVideoType == MUSIC_VIDEO_TYPE_OMV
 
     /** Whether YouTube reported a type at all. */
     fun isKnown(musicVideoType: String?): Boolean = normalize(musicVideoType) != null

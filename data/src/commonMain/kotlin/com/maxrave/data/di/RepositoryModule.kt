@@ -22,6 +22,7 @@ import com.maxrave.data.repository.PlaybackPositionRepositoryImpl
 import com.maxrave.data.repository.PlaylistRepositoryImpl
 import com.maxrave.data.repository.PodcastRepositoryImpl
 import com.maxrave.data.repository.RecognitionHistoryRepositoryImpl
+import com.maxrave.data.repository.MusicVideoRepositoryImpl
 import com.maxrave.data.repository.SearchRepositoryImpl
 import com.maxrave.data.repository.SongRepositoryImpl
 import com.maxrave.data.repository.StreamRepositoryImpl
@@ -48,6 +49,7 @@ import com.maxrave.domain.repository.PlaybackPositionRepository
 import com.maxrave.domain.repository.PlaylistRepository
 import com.maxrave.domain.repository.PodcastRepository
 import com.maxrave.domain.repository.RecognitionHistoryRepository
+import com.maxrave.domain.repository.MusicVideoRepository
 import com.maxrave.domain.repository.SearchRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
@@ -127,6 +129,10 @@ val repositoryModule =
 
         single<SearchRepository>(createdAtStart = true) {
             SearchRepositoryImpl(get(), get())
+        }
+
+        single<MusicVideoRepository> {
+            MusicVideoRepositoryImpl(get(), get())
         }
 
         single<SongRepository>(createdAtStart = true) {

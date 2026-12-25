@@ -42,6 +42,9 @@ object Config {
     const val MAIN_PLAYER = "mainPlayer"
     const val SECONDARY_PLAYER = "secondaryPlayer"
 
+    // The silent player holding the music video of the song that is playing.
+    const val MUSIC_VIDEO_PLAYER = "musicVideoPlayer"
+
     val REMOVED_SONG_DATE_TIME: LocalDateTime = LocalDateTime(LocalDate(2003, Month.AUGUST, 26), LocalTime(3, 0))
 }
 

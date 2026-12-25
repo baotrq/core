@@ -2,6 +2,7 @@ package com.maxrave.data.repository
 
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.maxrave.kotlinytmusicscraper.pages.RadioBuilderParser
+import com.maxrave.domain.mediaservice.musicvideo.MusicVideoCounterparts
 import com.maxrave.domain.data.model.genre.SongGenre
 import com.maxrave.data.genre.SongGenreFetcher
 import com.maxrave.data.audioanalysis.AudioAnalysisContributor
@@ -33,6 +34,7 @@ import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.repository.BlockedContentRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.utils.MusicVideoType
+import com.maxrave.domain.utils.showsOnlyWords
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.YouTubeLikeStatus
 import com.maxrave.domain.utils.isLive
@@ -516,6 +518,14 @@ internal class SongRepositoryImpl(
      * plays videos beats one that plays nothing.
      */
     private suspend fun List<SongItem>.preferAudioWhenRadioAudioOnly(isRadio: Boolean): List<SongItem> {
+        // The video YouTube named for each song, for the player's Song / Video switch.
+        MusicVideoCounterparts.record(
+            mapNotNull { item ->
+                item.counterpart
+                    ?.takeIf { MusicVideoType.isAudio(item.musicVideoType) && MusicVideoType.isOfficialVideo(it.musicVideoType) && !showsOnlyWords(it.title, item.title) }
+                    ?.let { item.id to it.id }
+            }.toMap(),
+        )
         if (!isRadio) return this
         if (dataStoreManager.radioAudioOnly.first() != TRUE) return this
         val songs =

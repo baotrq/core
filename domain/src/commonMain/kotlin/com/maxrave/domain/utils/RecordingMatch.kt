@@ -108,3 +108,35 @@ fun isSameRecording(
     // lengths nothing else matched.
     return candidateDuration != null && abs(candidateDuration - durationSeconds) <= toleranceSeconds
 }
+
+
+/**
+ * Whether a video on YouTube is the music video of this song, by the same artist. Looser about the title than
+ * [isSameRecording], since a video's carries words of its own ("Official MV"), and blind to the length,
+ * since a video adds an intro or a skit. A lyric video or an "official audio" is not one.
+ */
+fun isMusicVideoOf(
+    videoTitle: String,
+    videoArtist: String,
+    title: String,
+    artist: String,
+): Boolean {
+    val wantedArtists = artistKeys(artist)
+    val theirArtists = artistKeys(videoArtist)
+    // The artist's own channel only: anyone can put the artist's name in a title.
+    if (wantedArtists.isEmpty() || !sharesAnArtist(wantedArtists, theirArtists)) return false
+    if (showsOnlyWords(videoTitle, title)) return false
+    if (versionWords(videoTitle, videoArtist) != versionWords(title, artist)) return false
+    if (titleCores(videoTitle, theirArtists + wantedArtists).intersect(titleCores(title, wantedArtists)).isNotEmpty()) return true
+    val plain = folded(title.replace(BRACKETED, " "))
+    return plain.isNotEmpty() && " ${folded(videoTitle)} ".contains(" $plain ")
+}
+
+/** Whether a video says it is only the words or a still picture, unless the song itself is called that. */
+fun showsOnlyWords(
+    videoTitle: String,
+    songTitle: String,
+): Boolean = (folded(videoTitle).split(' ') - folded(songTitle).split(' ').toSet()).any { it in NO_PICTURE_WORDS } || LYRIC_VIDEO_VI in folded(videoTitle)
+
+private val NO_PICTURE_WORDS = setOf("lyric", "lyrics", "lyrical", "letra", "audio", "karaoke")
+private const val LYRIC_VIDEO_VI = "loi bai hat"
