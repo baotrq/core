@@ -260,6 +260,8 @@ fun MediaPlayerViewWithSubtitle(
     translatedLyricsData: Lyrics? = null,
     mainTextStyle: TextStyle,
     translatedTextStyle: TextStyle,
+    // Fills the frame it is given and cuts what does not fit, its middle kept; false shows it whole.
+    cropToFill: Boolean = false,
 ) {
     val player: Player = koinInject(named(playerName))
 
@@ -468,10 +470,11 @@ fun MediaPlayerViewWithSubtitle(
                             ).crossfade(550)
                             .build(),
                     contentDescription = null,
-                    contentScale = ContentScale.FillHeight,
+                    contentScale = if (cropToFill) ContentScale.Crop else ContentScale.FillHeight,
                     modifier =
                         Modifier
                             .fillMaxHeight()
+                            .then(if (cropToFill) Modifier.fillMaxWidth() else Modifier)
                             .align(Alignment.Center),
                 )
             } else {
@@ -479,6 +482,14 @@ fun MediaPlayerViewWithSubtitle(
                     player = player,
                     surfaceType = SURFACE_TYPE_SURFACE_VIEW,
                     modifier =
+                        if (cropToFill) {
+                            Modifier
+                                .fillMaxSize()
+                                .resizeWithContentScale(
+                                    contentScale = ContentScale.Crop,
+                                    sourceSizeDp = presentationState.videoSizeDp,
+                                )
+                        } else {
                         Modifier
                             .wrapContentSize()
                             // The size the player already has, not a listener waiting for a change:
@@ -486,12 +497,23 @@ fun MediaPlayerViewWithSubtitle(
                             // size that differs from its last one, so a view composed mid-video
                             // (Now Playing reopened after fullscreen) never heard it and sat at 16:9.
                             .aspectRatio(presentationState.videoSizeDp?.let { it.width / it.height } ?: 16f / 9)
-                            .align(Alignment.Center),
+                            .align(Alignment.Center)
+                        },
                 )
 
                 if (presentationState.coverSurface) {
-                    // Cover the surface that is being prepared with a shutter
-                    Box(Modifier.background(Color.Black))
+                    if (cropToFill) {
+                        // Most of the page: the cover stands in until the first frame, not a black slab.
+                        AsyncImage(
+                            model = artworkUri,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                    } else {
+                        // Cover the surface that is being prepared with a shutter
+                        Box(Modifier.background(Color.Black))
+                    }
                 }
             }
         }

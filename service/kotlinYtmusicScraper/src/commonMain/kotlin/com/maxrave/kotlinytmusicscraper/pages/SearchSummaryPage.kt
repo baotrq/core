@@ -78,13 +78,13 @@ data class SearchSummaryPage(
                                 .find { it.buttonRenderer?.icon?.iconType == "MUSIC_SHUFFLE" }
                                 ?.buttonRenderer
                                 ?.command
-                                ?.watchPlaylistEndpoint ?: return null,
+                                ?.watchPlaylistEndpoint,
                         radioEndpoint =
                             renderer.buttons
                                 .find { it.buttonRenderer?.icon?.iconType == "MIX" }
                                 ?.buttonRenderer
                                 ?.command
-                                ?.watchPlaylistEndpoint ?: return null,
+                                ?.watchPlaylistEndpoint,
                     )
                 }
 
@@ -115,6 +115,29 @@ data class SearchSummaryPage(
                             renderer.subtitleBadges?.find {
                                 it.musicInlineBadgeRenderer?.icon?.iconType == "MUSIC_EXPLICIT_BADGE"
                             } != null,
+                    )
+                }
+
+                renderer.onTap.browseEndpoint?.isPlaylistEndpoint == true -> {
+                    PlaylistItem(
+                        id = renderer.onTap.browseEndpoint.browseId.removePrefix("VL"),
+                        title =
+                            renderer.title.runs
+                                ?.firstOrNull()
+                                ?.text ?: return null,
+                        author =
+                            subtitle?.getOrNull(1)?.firstOrNull()?.let {
+                                Artist(
+                                    name = it.text,
+                                    id = it.navigationEndpoint?.browseEndpoint?.browseId,
+                                )
+                            },
+                        songCountText = null,
+                        thumbnail = renderer.thumbnail.musicThumbnailRenderer?.getThumbnailUrl() ?: return null,
+                        playEndpoint = null,
+                        shuffleEndpoint =
+                            renderer.buttons
+                                .firstNotNullOfOrNull { it.buttonRenderer?.command?.watchPlaylistEndpoint } ?: return null,
                     )
                 }
 

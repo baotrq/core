@@ -86,6 +86,7 @@ import com.maxrave.kotlinytmusicscraper.pages.RadioBuilderParser
 import com.maxrave.kotlinytmusicscraper.pages.RelatedPage
 import com.maxrave.kotlinytmusicscraper.pages.SearchPage
 import com.maxrave.kotlinytmusicscraper.pages.SearchResult
+import com.maxrave.kotlinytmusicscraper.pages.SearchSummaryPage
 import com.maxrave.kotlinytmusicscraper.pages.SearchSuggestionPage
 import com.maxrave.kotlinytmusicscraper.parser.fromPlaylistContinuationToTrackWithSetVideoId
 import com.maxrave.kotlinytmusicscraper.parser.fromPlaylistContinuationToTracks
@@ -345,6 +346,27 @@ class YouTube {
                         ?.continuations
                         ?.getContinuation(),
             )
+        }
+
+    /**
+     * The one result YouTube Music puts in the big card above a search with no filter: a song, a
+     * video, an artist, an album or a playlist. Null when it shows no card, or one of another kind.
+     */
+    suspend fun searchTopResult(query: String): Result<YTItem?> =
+        runCatching {
+            ytMusic
+                .search(WEB_REMIX, query)
+                .body<SearchResponse>()
+                .contents
+                ?.tabbedSearchResultsRenderer
+                ?.tabs
+                ?.firstOrNull()
+                ?.tabRenderer
+                ?.content
+                ?.sectionListRenderer
+                ?.contents
+                ?.firstNotNullOfOrNull { it.musicCardShelfRenderer }
+                ?.let { SearchSummaryPage.fromMusicCardShelfRenderer(it) }
         }
 
     /**

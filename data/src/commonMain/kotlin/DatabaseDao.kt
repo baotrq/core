@@ -1728,13 +1728,23 @@ interface DatabaseDao {
      * the process timezone; doing them in Kotlin costs one scan and is timezone-correct.
      */
     @Query(
-        "SELECT timestamp, listenedSecond FROM playback_event" +
+        "SELECT timestamp, listenedSecond, videoId FROM playback_event" +
             " WHERE timestamp BETWEEN :startTimestamp AND :endTimestamp",
     )
     suspend fun getPlaybackSamplesInRange(
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,
     ): List<PlaybackSample>
+
+    /** The songs whose first play ever falls inside the range; MIN is over the whole history. */
+    @Query(
+        "SELECT videoId FROM playback_event GROUP BY videoId" +
+            " HAVING MIN(timestamp) BETWEEN :startTimestamp AND :endTimestamp",
+    )
+    suspend fun getNewTrackIdsInRange(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ): List<String>
 
     /** When the first play still in the history happened, or null when there is none. */
     @Query("SELECT MIN(timestamp) FROM playback_event")

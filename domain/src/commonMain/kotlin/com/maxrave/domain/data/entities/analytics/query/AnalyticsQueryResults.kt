@@ -17,6 +17,7 @@ import kotlinx.datetime.LocalDateTime
 data class PlaybackSample(
     @ColumnInfo(name = "timestamp") val timestamp: LocalDateTime,
     @ColumnInfo(name = "listenedSecond") val listenedSecond: Long,
+    @ColumnInfo(name = "videoId") val videoId: String = "",
 )
 
 /**

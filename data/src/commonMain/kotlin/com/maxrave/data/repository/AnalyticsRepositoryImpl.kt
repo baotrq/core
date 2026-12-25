@@ -5,6 +5,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.async
 import com.maxrave.domain.data.model.analytics.listeningSessions
+import com.maxrave.domain.data.model.analytics.longestStreak
+import com.maxrave.domain.data.model.analytics.newTracksOf
+import com.maxrave.domain.data.model.analytics.repeatDayOf
 import com.maxrave.domain.data.model.analytics.GenreStats
 import com.maxrave.domain.data.entities.analytics.query.ArtistListening
 import com.maxrave.data.genre.SongGenreFetcher
@@ -245,12 +248,16 @@ internal class AnalyticsRepositoryImpl(
             // hour and the date read straight off it. Decoding the raw column by hand is what put
             // this screen's busiest hour at 03:00 on a UTC+7 machine.
             val hours = IntArray(24)
+            val hourSeconds = LongArray(24)
             val perDay = mutableMapOf<LocalDate, Int>()
+            val daySeconds = mutableMapOf<LocalDate, Long>()
             var listened = 0L
             samples.forEach { sample ->
                 hours[sample.timestamp.hour]++
                 perDay[sample.timestamp.date] = (perDay[sample.timestamp.date] ?: 0) + 1
                 listened += sample.listenedSecond
+                hourSeconds[sample.timestamp.hour] += sample.listenedSecond
+                daySeconds[sample.timestamp.date] = (daySeconds[sample.timestamp.date] ?: 0L) + sample.listenedSecond
             }
             val busiest = perDay.maxByOrNull { it.value }
             val sessions = listeningSessions(samples)
@@ -262,6 +269,8 @@ internal class AnalyticsRepositoryImpl(
             val artistPlays = analyticsDatasource.getArtistPlayCountsInRange(startTimestamp, endTimestamp)
             val decades = analyticsDatasource.getDecadeCountsInRange(startTimestamp, endTimestamp)
             val datedPlays = analyticsDatasource.getDatedPlayCountInRange(startTimestamp, endTimestamp)
+            val artistTimes = analyticsDatasource.queryTopArtistsWithTimeInRange(startTimestamp, endTimestamp)
+            val newTracks = newTracksOf(samples, analyticsDatasource.getNewTrackIdsInRange(startTimestamp, endTimestamp).toSet())
 
             AnalyticsPeriodStats(
                 plays = samples.size.toLong(),
@@ -279,6 +288,14 @@ internal class AnalyticsRepositoryImpl(
                 sessions = sessions.count,
                 longestSessionSeconds = sessions.longestSeconds,
                 longestSessionDay = sessions.longestDay,
+                secondsByDay = daySeconds,
+                secondsByHour = hourSeconds.toList(),
+                secondsByArtist = artistTimes.associate { it.channelId to it.totalListeningTime },
+                longestStreak = longestStreak(daySeconds.keys),
+                repeatDay = repeatDayOf(samples),
+                newTrackCount = newTracks.size,
+                newTracks = newTracks.take(10),
+                newTrackSeconds = newTracks.sumOf { it.seconds },
                 fingerprint =
                     fingerprintOf(
                         dailyCounts = perDay.values.toList(),

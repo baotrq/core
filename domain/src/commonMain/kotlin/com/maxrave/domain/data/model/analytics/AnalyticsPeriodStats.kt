@@ -1,5 +1,6 @@
 package com.maxrave.domain.data.model.analytics
 
+import com.maxrave.domain.data.entities.analytics.query.PlaybackSample
 import kotlinx.datetime.LocalDate
 
 /**
@@ -33,6 +34,22 @@ data class AnalyticsPeriodStats(
     val longestSessionSeconds: Long = 0,
     /** The day the longest session started on. */
     val longestSessionDay: LocalDate? = null,
+    /** Seconds listened on each local day that had a play. */
+    val secondsByDay: Map<LocalDate, Long> = emptyMap(),
+    /** 24 entries, seconds listened per local hour, index 0 = midnight. */
+    val secondsByHour: List<Long> = List(24) { 0L },
+    /** Seconds with each artist, by channel id; a track with two artists counts for both. */
+    val secondsByArtist: Map<String, Long> = emptyMap(),
+    /** The longest run of days in a row with at least one play. */
+    val longestStreak: Int = 0,
+    /** The song played the most times in one day; null when none was played twice in a day. */
+    val repeatDay: RepeatDay? = null,
+    /** How many songs were heard for the first time ever inside the span. */
+    val newTrackCount: Int = 0,
+    /** The most played of them, at most ten. */
+    val newTracks: List<TrackListening> = emptyList(),
+    /** Seconds spent on all of them. */
+    val newTrackSeconds: Long = 0,
 ) {
     /** Plays per day over the days that had any, not over the calendar span. */
     val playsPerActiveDay: Int
@@ -41,6 +58,55 @@ data class AnalyticsPeriodStats(
     /** True when there is nothing here at all, so the UI can skip the whole period. */
     val isEmpty: Boolean get() = plays == 0L
 }
+
+/** One song's plays and listened seconds inside a span. */
+data class TrackListening(
+    val videoId: String,
+    val plays: Int,
+    val seconds: Long,
+)
+
+/** A song and the day it was played [plays] times. */
+data class RepeatDay(
+    val videoId: String,
+    val day: LocalDate,
+    val plays: Int,
+)
+
+/** The longest run of consecutive days in [days]. */
+fun longestStreak(days: Collection<LocalDate>): Int {
+    var best = 0
+    var run = 0
+    var last: Long? = null
+    days.map { it.toEpochDays().toLong() }.distinct().sorted().forEach { day ->
+        run = if (last == day - 1) run + 1 else 1
+        last = day
+        if (run > best) best = run
+    }
+    return best
+}
+
+/** The song played most often on a single day, if any was played twice; the earliest such day wins a tie. */
+fun repeatDayOf(plays: List<PlaybackSample>): RepeatDay? =
+    plays
+        .groupingBy { it.videoId to it.timestamp.date }
+        .eachCount()
+        .entries
+        .filter { it.value > 1 }
+        .sortedWith(compareByDescending<Map.Entry<Pair<String, LocalDate>, Int>> { it.value }.thenBy { it.key.second })
+        .firstOrNull()
+        ?.let { RepeatDay(videoId = it.key.first, day = it.key.second, plays = it.value) }
+
+/** The plays of [newIds] inside the span, most played first, then longest listened. */
+fun newTracksOf(
+    plays: List<PlaybackSample>,
+    newIds: Set<String>,
+): List<TrackListening> =
+    plays
+        .filter { it.videoId in newIds }
+        .groupBy { it.videoId }
+        .map { (videoId, own) -> TrackListening(videoId, own.size, own.sumOf { it.listenedSecond }) }
+        .sortedWith(compareByDescending<TrackListening> { it.plays }.thenByDescending { it.seconds })
 
 data class DecadePlays(
     val decade: Int,
