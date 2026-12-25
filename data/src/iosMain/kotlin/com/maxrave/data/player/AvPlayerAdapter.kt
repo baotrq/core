@@ -1365,7 +1365,7 @@ class AvPlayerAdapter internal constructor(
  * The ceiling for a "1080p" / "720p" / "360p" label: a square whose side is that height's 16:9 width,
  * so a landscape video stops at that height and a portrait one at the same long side.
  */
-private fun videoSquare(label: String): kotlinx.cinterop.CValue<platform.CoreGraphics.CGSize>? {
+internal fun videoSquare(label: String): kotlinx.cinterop.CValue<platform.CoreGraphics.CGSize>? {
     val height = label.removeSuffix("p").toIntOrNull() ?: return null
     val side = height * 16.0 / 9.0
     return platform.CoreGraphics.CGSizeMake(side, side)

@@ -2,8 +2,10 @@ package com.maxrave.data.di.loader
 
 import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.data.player.AvPlayerAdapter
+import com.maxrave.data.player.IosMusicVideoPlayer
 import com.maxrave.data.player.IosAudioCache
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.mediaservice.musicvideo.MusicVideoPlayer
 import kotlinx.coroutines.flow.first
 import com.maxrave.data.player.IosDownloads
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
@@ -39,6 +41,8 @@ actual fun loadMediaService() {
         single { IosAudioCache { get<DataStoreManager>().maxSongCacheSize.first().toLong() } }
         single { AvPlayerAdapter(get(), get(), get()) }
         single<MediaPlayerInterface> { get<AvPlayerAdapter>() }
+        single { IosMusicVideoPlayer(get(), get(), get(), get()) }
+        single<MusicVideoPlayer> { get<IosMusicVideoPlayer>() }
         single { IosDownloads(get(), get(), get(), get()) }
         single<DownloadHandler> { get<IosDownloads>() }
         single<CacheRepository> { get<IosDownloads>() }

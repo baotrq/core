@@ -379,6 +379,38 @@ internal class IosAudioCache(
         }
     }
 
+    /**
+     * Mono 8 kHz sound of [videoId]'s audio, for telling where a song sits in its music video. Reads what
+     * is downloaded or cached, otherwise fetches it from [url]; a [temporary] fetch is not kept.
+     */
+    suspend fun sound(
+        videoId: String,
+        downloaded: Path,
+        temporary: Boolean,
+        url: suspend () -> String?,
+    ): ShortArray? {
+        val saved = downloaded.takeIf { fileSystem().exists(it) } ?: completeFile(videoId)
+        val name = if (temporary && saved == null) "listen-$videoId" else videoId
+        return try {
+            var source = saved ?: completeFile(name)
+            if (source == null) {
+                // A fill already running is the song playing: it is waited for, not touched.
+                val running = entry(name)?.filler?.takeIf { it.isActive }
+                if (running != null) {
+                    running.join()
+                } else {
+                    fill(name, url() ?: return null)
+                    entry(name)?.filler?.join()
+                }
+                source = completeFile(name) ?: return null
+            }
+            repairFragmentedDurations(source)
+            decodeLock.withLock { decode8k(source) }
+        } finally {
+            if (name != videoId) remove(name)
+        }
+    }
+
     // ---------- Analysis ----------
 
     fun analysisOf(videoId: String): TrackAnalysis? = analyses.value[videoId]
